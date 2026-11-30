@@ -55,10 +55,15 @@ public class GroupChannel
     // 支持音频输入的模型较少，默认关闭。
     public bool EnableAudioMultimodal { get; set; } = false;
 
-    // === 媒体保留轮数（v5.0.3，每组独立）===
-    // 图片/视频/音频发出后，后面还有几轮对话时仍随请求发送；超过后在序列化阶段自动剥离为占位文本
-    // （只读判定，不改写对话历史）。0 = 仅本轮回合发送、常驻媒体不受轮数限制（旧行为，默认）。
-    public int MediaKeepRounds { get; set; } = 0;
+    // === 媒体保留轮数（v5.0.3，每组独立，默认关闭 = 一切照旧）===
+    // 关闭（默认）：当轮媒体照发；AI 用 persistent=true 的常驻图片每轮都随请求发送，直到这段对话被记忆压缩归档；
+    //            临时查看（未传 persistent）在该轮结束后即移除消息。= 与旧版本完全一致。
+    // 开启后：媒体最多保留 MediaKeepRounds 轮，到期在序列化阶段自动剥离为占位文本（只读判定，不改写对话历史），
+    //        常驻媒体同样受这个上限约束；临时查看也不再立刻删消息，留满轮数后自然过期。
+    public bool MediaKeepRoundsEnabled { get; set; } = false;
+
+    /// <summary>媒体保留轮数（0~50）：仅 <see cref="MediaKeepRoundsEnabled"/> 开启时生效。0 = 只发当轮。</summary>
+    public int MediaKeepRounds { get; set; } = 2;
 
     // === 智能思考/非思考切换（每组独立）===
     // 开启后本组默认非思考：回复更快、token 更省；当 AI 需要调用工具、处理群消息、

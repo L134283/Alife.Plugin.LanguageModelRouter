@@ -23,14 +23,14 @@ public static class NativeMultimodalProtocol
     /// 文本部分会清理旧版思维链前缀与媒体占位文本，避免污染上游上下文。
     /// <para>
     /// 媒体卫生规则（只读判定，不改写历史）：媒体只在"保留窗口"内随请求发送——
-    /// 目标组的 MediaKeepRounds 决定窗口大小（0 = 仅代表本轮的消息，历史媒体只有常驻才发送；
-    /// N &gt; 0 = 其后 N 轮内一律发送，超出后连同常驻媒体一起剥离）。
+    /// keepRounds = null（该组未开启限制）：当轮 + 常驻媒体；
+    /// keepRounds = N（该组开启限制）：其后 N 轮内一律发送，超出后连同常驻媒体一起剥离。
     /// 这样即便某次临时媒体没能及时清理，也绝不会在之后每一轮里反复发送、反复被上游拒绝。
     /// </para>
     /// </summary>
     public static JsonArray? TrySerializeWithMedia(
         ChatMessageContent message, bool allowImageVideo, bool allowAudio, bool allowPersistentMedia,
-        int roundsAgo, int keepRounds)
+        int roundsAgo, int? keepRounds)
     {
         JsonArray parts = new();
         bool hasMedia = false;

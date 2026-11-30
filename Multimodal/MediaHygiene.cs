@@ -77,19 +77,21 @@ public static class MediaHygiene
     /// <summary>
     /// 该媒体是否仍应随本次请求发送（"保留 N 轮后自动去除"的判定核心）。
     /// <para>
-    /// keepRounds = 0：旧规则——只发本轮消息里的媒体，历史媒体仅"常驻 + 面板允许常驻"才继续发送；
-    /// keepRounds = N &gt; 0：媒体在其后 N 轮内一律发送，超出后一律剥离（常驻媒体同样受此上限约束），
+    /// keepRounds = null（该组未开启「限制媒体保留轮数」，一切照旧）：
+    /// 本轮消息里的媒体照发；历史媒体只有"常驻 + 面板允许常驻"才继续发送，即常驻图片每轮都带、直到记忆压缩。
+    /// </para>
+    /// <para>
+    /// keepRounds = N（开关已开启）：媒体在其后 N 轮内发送，超出后一律剥离（常驻媒体同样受此上限约束），
     /// 从而避免 persistent 图片永久占上下文、越聊越贵。
     /// </para>
     /// </summary>
-    public static bool ShouldSendMedia(KernelContent content, int roundsAgo, int keepRounds, bool allowPersistentMedia)
+    public static bool ShouldSendMedia(KernelContent content, int roundsAgo, int? keepRounds, bool allowPersistentMedia)
     {
-        int window = Math.Max(0, keepRounds);
-        if (roundsAgo <= window)
-            return true;
+        if (keepRounds is int window)
+            return roundsAgo <= Math.Max(0, window);
 
-        // 超出窗口：配了保留轮数就按上限剥离；没配（0）时退回旧规则，常驻媒体继续发送
-        return window == 0 && allowPersistentMedia && IsPersistent(content);
+        // 未开启保留轮数：旧规则原样保留（当轮 + 常驻）
+        return roundsAgo == 0 || (allowPersistentMedia && IsPersistent(content));
     }
 
     /// <summary>统计历史里仍携带媒体的消息条数（仅用于日志/诊断）。</summary>

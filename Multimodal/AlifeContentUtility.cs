@@ -77,8 +77,8 @@ public static class AlifeContentUtility
                 if (persistentRequested && persistent == false)
                     Console.WriteLine("[灵枢] AI 请求常驻媒体，但面板未开启「允许媒体常驻上下文」，已降级为临时。");
 
-                // 本组配置的媒体保留轮数（0 = 仅当轮）：大于 0 时临时查看也留在上下文里，由序列化层到期自动剥离
-                int keepRounds = Math.Max(0, executor.GetMediaKeepRounds());
+                // 本组配置的媒体保留轮数：null = 未开启限制（临时查看一轮后移除，旧行为）；N > 0 时留在上下文里到期自动剥离
+                int? keepRounds = executor.GetMediaKeepRounds();
 
                 // 关键：不在本轮同步等待下载。框架的 XmlFunctionCaller 会等函数执行完才结束本轮对话，
                 // 下载慢/卡住时整轮对话（以及桌宠）都被拖着；改为后台执行，本轮立即结束，结果由下一轮回答。
@@ -95,7 +95,7 @@ public static class AlifeContentUtility
         Func<string, bool, KernelContent> fileToContent,
         string pathOrUrl,
         bool persistent,
-        int keepRounds,
+        int? keepRounds,
         CancellationToken cancellationToken)
     {
         bool isUrl = IsUrl(pathOrUrl);
@@ -185,11 +185,11 @@ public static class AlifeContentUtility
 
     /// <summary>
     /// 把内容作为一条正常用户消息加入对话并触发一次正常对话（AI 自身直接回答，无中间人二次转述）。
-    /// persistent=false 且本组未配置保留轮数（keepRounds=0）时，对话结束后移除该媒体消息；
-    /// persistent=true 或 keepRounds&gt;0 则留在上下文（后者由序列化层在 N 轮后自动剥离）。
+    /// persistent=false 且本组未开启「限制媒体保留轮数」（keepRounds=null）时，对话结束后移除该媒体消息（旧行为）；
+    /// persistent=true，或本组开启了限制且轮数 &gt; 0，则留在上下文（后者由序列化层在 N 轮后自动剥离）。
     /// 不 await：避免阻塞调用方（对齐官方写法），对话仍会走本插件的容灾管道。
     /// </summary>
-    static void StartContentChat(ChatBot chatBot, KernelContent content, bool persistent, int keepRounds)
+    static void StartContentChat(ChatBot chatBot, KernelContent content, bool persistent, int? keepRounds)
     {
         ChatMessageContent message = new(AuthorRole.User, [content])
         {
@@ -207,7 +207,7 @@ public static class AlifeContentUtility
                 if (result.Exception != null)
                     SafePoke(chatBot, "多模态内容分析失败：" + result.Exception.Message);
                 else
-                    keep = persistent || keepRounds > 0;
+                    keep = persistent || keepRounds is > 0;
             }
             catch (Exception e)
             {

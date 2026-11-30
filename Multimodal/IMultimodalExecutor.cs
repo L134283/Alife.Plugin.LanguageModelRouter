@@ -17,8 +17,8 @@ public interface IMultimodalExecutor
     string? GetContentBlockReason(string protocolTypeName);
 
     /// <summary>
-    /// 当前渠道组配置的"媒体保留轮数"（0 = 仅当轮）。
-    /// 大于 0 时，临时查看（未传 persistent）也不立刻删除媒体消息，而是由序列化层在 N 轮后自动剥离。
+    /// 当前渠道组的"媒体保留轮数"：null = 该组未开启限制（临时查看一轮后移除消息，旧行为）；
+    /// N = 开启限制，临时查看也不立刻删除，而是留满 N 轮后由序列化层自动剥离。
     /// </summary>
-    int GetMediaKeepRounds();
+    int? GetMediaKeepRounds();
 }
