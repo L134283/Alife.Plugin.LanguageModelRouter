@@ -22,12 +22,15 @@ public static class NativeMultimodalProtocol
     /// 仅当消息确实携带（且本组允许的）媒体时返回数组；否则返回 null，调用方回退到纯文本通道。
     /// 文本部分会清理旧版思维链前缀与媒体占位文本，避免污染上游上下文。
     /// <para>
-    /// 媒体卫生规则（只读判定，不改写历史）：只有**最后一条消息**（本轮消息）或**带常驻标记**的媒体
-    /// 才会随请求发送。这样即便某次临时媒体没能及时清理，也绝不会在之后每一轮里反复发送、反复被上游拒绝。
+    /// 媒体卫生规则（只读判定，不改写历史）：媒体只在"保留窗口"内随请求发送——
+    /// 目标组的 MediaKeepRounds 决定窗口大小（0 = 仅代表本轮的消息，历史媒体只有常驻才发送；
+    /// N &gt; 0 = 其后 N 轮内一律发送，超出后连同常驻媒体一起剥离）。
+    /// 这样即便某次临时媒体没能及时清理，也绝不会在之后每一轮里反复发送、反复被上游拒绝。
     /// </para>
     /// </summary>
     public static JsonArray? TrySerializeWithMedia(
-        ChatMessageContent message, bool allowImageVideo, bool allowAudio, bool allowPersistentMedia, bool isLastMessage)
+        ChatMessageContent message, bool allowImageVideo, bool allowAudio, bool allowPersistentMedia,
+        int roundsAgo, int keepRounds)
     {
         JsonArray parts = new();
         bool hasMedia = false;
@@ -52,9 +55,8 @@ public static class NativeMultimodalProtocol
             if (handler == null || IsAllowed(handler.ProtocolTypeName, allowImageVideo, allowAudio) == false)
                 continue;
 
-            // 非本轮的历史媒体：只有"常驻"且面板允许常驻时才继续随请求发送
-            if (isLastMessage == false
-                && (allowPersistentMedia == false || MediaHygiene.IsPersistent(item) == false))
+            // 保留窗口之外的历史媒体：不再随请求发送（降级为占位文本由纯文本通道处理）
+            if (MediaHygiene.ShouldSendMedia(item, roundsAgo, keepRounds, allowPersistentMedia) == false)
                 continue;
 
             try

@@ -35,13 +35,16 @@ public static class OpenAIChatProtocol
     /// <summary>
     /// 序列化整段对话历史。allowImageVideo / allowAudio 为本次请求目标组的原生多模态开关：
     /// 未开启的类型会被剥离为占位文本（如 [图片]），避免把媒体塞给不支持的上游。
-    /// allowPersistentMedia 决定历史中的"常驻媒体"是否继续随请求发送（只在最后一条消息之外生效）。
+    /// keepMediaRounds 为目标组的"媒体保留轮数"：媒体在发出后的 N 轮内仍随请求发送，超出后自动剥离；
+    /// 0 = 只发本轮媒体（历史媒体仅常驻且 allowPersistentMedia 时发送）。
     /// mediaIncluded 返回本次请求体里是否真的带了媒体（供"被拒后去图重试"判断）。
     /// </summary>
     public static JsonArray SerializeHistory(
-        ChatHistory history, bool allowImageVideo, bool allowAudio, bool allowPersistentMedia, out bool mediaIncluded)
+        ChatHistory history, bool allowImageVideo, bool allowAudio, bool allowPersistentMedia,
+        int keepMediaRounds, out bool mediaIncluded)
     {
         bool hasMedia = false;
+        int[] roundsAgo = MediaHygiene.ComputeRoundsAgo(history);
         JsonArray messages = new();
         for (int i = 0; i < history.Count; i++)
         {
@@ -53,7 +56,7 @@ public static class OpenAIChatProtocol
 
             // 只有用户消息可能携带媒体（图片/视频/音频），其余角色一律纯文本
             JsonNode content = role == "user"
-                ? SerializeUserContent(message, allowImageVideo, allowAudio, allowPersistentMedia, i == history.Count - 1, ref hasMedia)
+                ? SerializeUserContent(message, allowImageVideo, allowAudio, allowPersistentMedia, roundsAgo[i], keepMediaRounds, ref hasMedia)
                 : JsonValue.Create(StripThinkPrefix(message.Content))!;
 
             messages.Add(new JsonObject {
@@ -67,11 +70,12 @@ public static class OpenAIChatProtocol
     }
 
     static JsonNode SerializeUserContent(
-        ChatMessageContent message, bool allowImageVideo, bool allowAudio, bool allowPersistentMedia, bool isLastMessage, ref bool mediaIncluded)
+        ChatMessageContent message, bool allowImageVideo, bool allowAudio, bool allowPersistentMedia,
+        int roundsAgo, int keepRounds, ref bool mediaIncluded)
     {
         // 携带可用媒体 → OpenAI 原生 content parts 数组
         JsonArray? parts = NativeMultimodalProtocol.TrySerializeWithMedia(
-            message, allowImageVideo, allowAudio, allowPersistentMedia, isLastMessage);
+            message, allowImageVideo, allowAudio, allowPersistentMedia, roundsAgo, keepRounds);
         if (parts != null)
         {
             mediaIncluded = true;

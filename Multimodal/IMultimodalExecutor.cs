@@ -15,4 +15,10 @@ public interface IMultimodalExecutor
     /// 可用返回 null；不可用返回给用户看的原因（未开启 / 刚被上游拒绝的冷却期）。
     /// </summary>
     string? GetContentBlockReason(string protocolTypeName);
+
+    /// <summary>
+    /// 当前渠道组配置的"媒体保留轮数"（0 = 仅当轮）。
+    /// 大于 0 时，临时查看（未传 persistent）也不立刻删除媒体消息，而是由序列化层在 N 轮后自动剥离。
+    /// </summary>
+    int GetMediaKeepRounds();
 }

@@ -142,6 +142,16 @@ public partial class LanguageModelRouter(
         return null;
     }
 
+    /// <summary>
+    /// 当前即将服务请求的渠道组的"媒体保留轮数"（0 = 仅当轮）。
+    /// 临时查看据此决定媒体消息是立刻删除，还是留在上下文里由序列化层在 N 轮后自动剥离。
+    /// </summary>
+    int IMultimodalExecutor.GetMediaKeepRounds()
+    {
+        FallbackGroup? group = GetPrimaryGroup(Configuration);
+        return group == null ? 0 : Math.Max(0, group.MediaKeepRounds);
+    }
+
     /// <summary>当前即将服务请求的渠道组是否开启了指定内容类型（= 容灾起始组）。</summary>
     internal bool IsCurrentGroupContentTypeEnabled(string protocolTypeName)
     {
@@ -339,7 +349,8 @@ public partial class LanguageModelRouter(
             {
                 int mediaMessages = MediaHygiene.CountMediaMessages(history);
                 if (mediaMessages > 0)
-                    Console.WriteLine($"[灵枢][诊断] 上下文中携带媒体的消息共 {mediaMessages} 条（仅最后一条/常驻项会随请求发送）");
+                    Console.WriteLine($"[灵枢][诊断] 上下文中携带媒体的消息共 {mediaMessages} 条"
+                        + "（仅当轮 + 各组「媒体保留轮数」窗口内 + 常驻项会随请求发送）");
             }
 
             await RequestAsync(
@@ -746,12 +757,14 @@ public partial class LanguageModelRouter(
         bool allowImageVideo = allowMedia && group.EnableNativeMultimodal;
         bool allowAudio = allowMedia && group.EnableAudioMultimodal;
         bool allowPersistentMedia = allowMedia && (Configuration?.EnablePersistentMedia ?? true);
+        // 媒体保留轮数取目标组：媒体在其后 N 轮内自动随请求发送，超出后自动剥离（0 = 旧行为，仅当轮 + 常驻不限）
+        int keepMediaRounds = Math.Max(0, group.MediaKeepRounds);
 
         JsonObject payload = new()
         {
             ["model"] = group.ModelId,
             ["messages"] = OpenAIChatProtocol.SerializeHistory(
-                history, allowImageVideo, allowAudio, allowPersistentMedia, out mediaIncluded),
+                history, allowImageVideo, allowAudio, allowPersistentMedia, keepMediaRounds, out mediaIncluded),
             ["stream"] = true,
             // 主动索取用量：多数兼容端点支持，官方插件未设置导致统计长期为 0
             ["stream_options"] = new JsonObject { ["include_usage"] = true }
@@ -1095,6 +1108,12 @@ public partial class LanguageModelRouter(
                 ? "查看内容时可以用 persistent=true 让它常驻上下文：之后的若干轮对话里你依然能看到它（直到对话被压缩归档）。"
                   + "用户主动发图给你看、或需要后续持续参考时请用 persistent=true；只是顺手看一眼、无需记住时不要传，省 token。"
                 : "常驻上下文（persistent）当前未开启，媒体只在调用它的那一轮可见；若需要之后继续参考，请再次 Load。");
+
+            // 按组配置的媒体保留上限（v5.0.3）：让 AI 明白"之前看过的图会自动消失"，不要凭记忆硬猜
+            int maxKeepRounds = groups.Count > 0 ? groups.Max(g => Math.Max(0, g.MediaKeepRounds)) : 0;
+            if (maxKeepRounds > 0)
+                sb.AppendLine($"媒体只保留最近约 {maxKeepRounds} 轮：更早的图片/视频/音频会自动从上下文中移除。"
+                    + "如果用户问到较早的内容而你已看不到原图，请说明看不到，或请用户重新发送，不要凭记忆编造细节。");
         }
 
         // 自定义命令刻意不写进提示词：命令由插件在消息进入上下文前拦下，
@@ -1452,7 +1471,8 @@ public partial class LanguageModelRouter(
                 ExtraBodyNotThinking: ParseExtraBody(channel.ExtraBodyNotThinking),
                 EnableNativeMultimodal: channel.EnableNativeMultimodal,
                 EnableAudioMultimodal: channel.EnableAudioMultimodal,
-                SmartThinkingEnabled: channel.SmartThinkingEnabled));
+                SmartThinkingEnabled: channel.SmartThinkingEnabled,
+                MediaKeepRounds: channel.MediaKeepRounds));
         }
 
         return groups;
@@ -1536,4 +1556,5 @@ internal sealed record FallbackGroup(
     IReadOnlyDictionary<string, JsonNode?>? ExtraBodyNotThinking = null,
     bool EnableNativeMultimodal = false,
     bool EnableAudioMultimodal = false,
-    bool SmartThinkingEnabled = false);
+    bool SmartThinkingEnabled = false,
+    int MediaKeepRounds = 0);

@@ -57,6 +57,41 @@ public static class MediaHygiene
         };
     }
 
+    /// <summary>
+    /// 媒体保留窗口：为每条消息计算"距今几轮"，等于它后面还有几条用户消息。
+    /// 本轮消息为 0、上一轮的为 1……用户消息即"一轮"的分界，群聊/工具调用混排时同样成立。
+    /// </summary>
+    public static int[] ComputeRoundsAgo(ChatHistory history)
+    {
+        int[] roundsAgo = new int[history.Count];
+        int seenUserMessages = 0;
+        for (int i = history.Count - 1; i >= 0; i--)
+        {
+            roundsAgo[i] = seenUserMessages;
+            if (history[i].Role == AuthorRole.User)
+                seenUserMessages++;
+        }
+        return roundsAgo;
+    }
+
+    /// <summary>
+    /// 该媒体是否仍应随本次请求发送（"保留 N 轮后自动去除"的判定核心）。
+    /// <para>
+    /// keepRounds = 0：旧规则——只发本轮消息里的媒体，历史媒体仅"常驻 + 面板允许常驻"才继续发送；
+    /// keepRounds = N &gt; 0：媒体在其后 N 轮内一律发送，超出后一律剥离（常驻媒体同样受此上限约束），
+    /// 从而避免 persistent 图片永久占上下文、越聊越贵。
+    /// </para>
+    /// </summary>
+    public static bool ShouldSendMedia(KernelContent content, int roundsAgo, int keepRounds, bool allowPersistentMedia)
+    {
+        int window = Math.Max(0, keepRounds);
+        if (roundsAgo <= window)
+            return true;
+
+        // 超出窗口：配了保留轮数就按上限剥离；没配（0）时退回旧规则，常驻媒体继续发送
+        return window == 0 && allowPersistentMedia && IsPersistent(content);
+    }
+
     /// <summary>统计历史里仍携带媒体的消息条数（仅用于日志/诊断）。</summary>
     public static int CountMediaMessages(ChatHistory history)
     {

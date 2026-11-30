@@ -1846,6 +1846,12 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
         CompactSwitch(b, $"audioMultimodal_{g}", ch.EnableAudioMultimodal,
             v => ch.EnableAudioMultimodal = v,
             "音频输入", "把音频直接发给模型听（少数模型支持，默认关闭）");
+        AddInput(b, "媒体保留轮数（0 = 仅当轮）", ch.MediaKeepRounds.ToString(), v =>
+        {
+            if (int.TryParse(v, out int n))
+                ch.MediaKeepRounds = Math.Clamp(n, 0, 50);
+        });
+        Note(b, "图片/视频/音频发出后还随对话发送几轮，超过后自动从上下文移除（本组常驻媒体同样受限）；0 = 只在当轮发送、常驻不受限");
         CompactSwitch(b, $"smartThinking_{g}", ch.SmartThinkingEnabled,
             v => ch.SmartThinkingEnabled = v,
             "智能思考（本组独立）", "平时不思考，更快更省；调用工具等复杂任务时自动思考");
@@ -2227,7 +2233,9 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
         CompactSwitch(b, "persistentMediaCheck", Configuration.EnablePersistentMedia,
             v => Configuration.EnablePersistentMedia = v,
             "允许图片常驻上下文",
-            "开启后 AI 可用 persistent=true 让这张图在之后多轮对话里依然可见（直到该段对话被记忆压缩归档）");
+            "开启后 AI 可用 persistent=true 让这张图在之后多轮对话里依然可见（各组设了「媒体保留轮数」时按该轮数到期移除，否则保留到该段对话被记忆压缩归档）");
+
+        Note(b, "「媒体保留轮数」在每组渠道卡片的「能力」区单独设置：图片/视频/音频发出后保留几轮，0 = 只发当轮。设了就按该轮数自动移除，常驻媒体也不例外");
 
         Fold(b, "multimodal-adv", "多模态进阶（超时 / 缓存 / 失败自愈 / 诊断）", () =>
         {
