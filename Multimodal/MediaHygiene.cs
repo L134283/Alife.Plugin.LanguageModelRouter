@@ -57,6 +57,74 @@ public static class MediaHygiene
         };
     }
 
+    /// <summary>媒体来源（原始路径 / 网址）的元数据键：用来识别"到期被剥离的媒体"，防止 AI 又把它加载回来。</summary>
+    public const string SourceKey = "lmsr.source";
+
+    /// <summary>把媒体来源写进元数据（保留原有键，如常驻标记）。</summary>
+    public static IReadOnlyDictionary<string, object?> WithSource(IReadOnlyDictionary<string, object?>? metadata, string source)
+    {
+        Dictionary<string, object?> merged = new(StringComparer.Ordinal);
+        if (metadata != null)
+        {
+            foreach (KeyValuePair<string, object?> pair in metadata)
+                merged[pair.Key] = pair.Value;
+        }
+        merged[SourceKey] = NormalizeSource(source);
+        return merged;
+    }
+
+    /// <summary>取媒体来源（没有记录返回 null）。</summary>
+    public static string? GetSource(KernelContent content)
+    {
+        if (content?.Metadata is { } metadata
+            && metadata.TryGetValue(SourceKey, out object? value)
+            && value is string source && source.Length > 0)
+        {
+            return source;
+        }
+        return null;
+    }
+
+    /// <summary>来源归一化：去首尾空白，QQ 消息里的 &amp; 还原成 &，便于和聊天文本比对。</summary>
+    public static string NormalizeSource(string? source)
+        => (source ?? "").Trim().Replace("&amp;", "&", StringComparison.Ordinal);
+
+    /// <summary>到期记录上限：超过后整体清空（只影响"是否阻止重复加载"的判断，不影响主流程）。</summary>
+    const int MaxExpiredSources = 300;
+
+    static readonly HashSet<string> expiredSources = new(StringComparer.Ordinal);
+    static readonly object expiredLock = new();
+
+    /// <summary>
+    /// 记录"已被保留策略从上下文剥离"的媒体来源。
+    /// 聊天记录里往往还留着图片链接，AI 看到占位后可能又调用 LoadImage 把同一张图加载回来，
+    /// 这等于图片从未被移除；记下来源后，加载入口可以拒绝这种自动重载（用户重新发送的除外）。
+    /// </summary>
+    public static void NoteExpired(string? source)
+    {
+        string key = NormalizeSource(source);
+        if (key.Length == 0)
+            return;
+
+        lock (expiredLock)
+        {
+            if (expiredSources.Count >= MaxExpiredSources)
+                expiredSources.Clear();
+            expiredSources.Add(key);
+        }
+    }
+
+    /// <summary>该来源的媒体是否已被保留策略移除。</summary>
+    public static bool IsExpired(string? source)
+    {
+        string key = NormalizeSource(source);
+        if (key.Length == 0)
+            return false;
+
+        lock (expiredLock)
+            return expiredSources.Contains(key);
+    }
+
     /// <summary>
     /// 媒体保留窗口：为每条消息计算"距今几轮"，等于它后面还有几条用户消息。
     /// 本轮消息为 0、上一轮的为 1……用户消息即"一轮"的分界，群聊/工具调用混排时同样成立。

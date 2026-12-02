@@ -128,12 +128,16 @@ public partial class LanguageModelRouter
     }
 
     /// <summary>调试日志：打印本次请求的媒体摘要（不打印 base64 本体，避免日志爆炸）。</summary>
-    void LogPayloadSummary(FallbackGroup group, ChatHistory history, bool mediaIncluded, bool allowImageVideo, bool allowAudio)
+    void LogPayloadSummary(FallbackGroup group, ChatHistory history, bool mediaIncluded, bool allowImageVideo, bool allowAudio, int expiredMediaCount = 0)
     {
         StringBuilder sb = new();
         sb.Append($"[灵枢][诊断] 请求 → 第{group.Slot + 1}组 {group.Endpoint.Host} / {group.ModelId}");
         sb.Append($"; 消息 {history.Count} 条; 媒体 {(mediaIncluded ? "含" : "无")}");
         sb.Append($"(image_url={(allowImageVideo ? "开" : "关")}, input_audio={(allowAudio ? "开" : "关")})");
+
+        // 到期剥离的数量：用来直接确认"几轮后剔除"是否生效
+        if (expiredMediaCount > 0)
+            sb.Append($"; 另有 {expiredMediaCount} 条消息里的媒体已到期剥离（本轮不发送）");
 
         if (mediaIncluded)
         {

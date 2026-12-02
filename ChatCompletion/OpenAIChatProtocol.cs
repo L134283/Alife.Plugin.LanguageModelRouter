@@ -37,13 +37,15 @@ public static class OpenAIChatProtocol
     /// 未开启的类型会被剥离为占位文本（如 [图片]），避免把媒体塞给不支持的上游。
     /// keepMediaRounds 为目标组的"媒体保留轮数"：null = 该组未开启限制（当轮 + 常驻媒体，旧行为）；
     /// N = 媒体在发出后的 N 轮内仍随请求发送，超出后自动剥离（含常驻媒体）。
-    /// mediaIncluded 返回本次请求体里是否真的带了媒体（供"被拒后去图重试"判断）。
+    /// mediaIncluded 返回本次请求体里是否真的带了媒体（供"被拒后去图重试"判断）；
+    /// expiredMediaCount 返回本次因超出保留窗口被剥离的媒体个数（诊断用）。
     /// </summary>
     public static JsonArray SerializeHistory(
         ChatHistory history, bool allowImageVideo, bool allowAudio, bool allowPersistentMedia,
-        int? keepMediaRounds, out bool mediaIncluded)
+        int? keepMediaRounds, out bool mediaIncluded, out int expiredMediaCount)
     {
         bool hasMedia = false;
+        int expired = 0;
         int[] roundsAgo = MediaHygiene.ComputeRoundsAgo(history);
         JsonArray messages = new();
         for (int i = 0; i < history.Count; i++)
@@ -56,7 +58,7 @@ public static class OpenAIChatProtocol
 
             // 只有用户消息可能携带媒体（图片/视频/音频），其余角色一律纯文本
             JsonNode content = role == "user"
-                ? SerializeUserContent(message, allowImageVideo, allowAudio, allowPersistentMedia, roundsAgo[i], keepMediaRounds, ref hasMedia)
+                ? SerializeUserContent(message, allowImageVideo, allowAudio, allowPersistentMedia, roundsAgo[i], keepMediaRounds, ref hasMedia, ref expired)
                 : JsonValue.Create(StripThinkPrefix(message.Content))!;
 
             messages.Add(new JsonObject {
@@ -66,26 +68,36 @@ public static class OpenAIChatProtocol
         }
 
         mediaIncluded = hasMedia;
+        expiredMediaCount = expired;
         return messages;
     }
 
     static JsonNode SerializeUserContent(
         ChatMessageContent message, bool allowImageVideo, bool allowAudio, bool allowPersistentMedia,
-        int roundsAgo, int? keepRounds, ref bool mediaIncluded)
+        int roundsAgo, int? keepRounds, ref bool mediaIncluded, ref int expiredMediaCount)
     {
         // 携带可用媒体 → OpenAI 原生 content parts 数组
         JsonArray? parts = NativeMultimodalProtocol.TrySerializeWithMedia(
-            message, allowImageVideo, allowAudio, allowPersistentMedia, roundsAgo, keepRounds);
+            message, allowImageVideo, allowAudio, allowPersistentMedia, roundsAgo, keepRounds, out bool hadExpiredMedia);
         if (parts != null)
         {
             mediaIncluded = true;
             return parts;
         }
 
+        if (hadExpiredMedia)
+            expiredMediaCount++;
+
         // 纯文本（或媒体全部被禁用）→ 字符串通道，保持最大兼容
         string text = StripThinkPrefix(message.Content);
         string? placeholder = NativeMultimodalProtocol.MediaTextPlaceholder(message, text);
-        return JsonValue.Create(placeholder ?? text)!;
+        if (placeholder != null)
+        {
+            // 媒体到期：占位里说明"已移除"，模型才不会以为自己还能看到原图
+            return JsonValue.Create(hadExpiredMedia ? NativeMultimodalProtocol.ExpiredMediaPlaceholder(placeholder) : placeholder)!;
+        }
+
+        return JsonValue.Create(hadExpiredMedia ? text + NativeMultimodalProtocol.ExpiredMediaSuffix : text)!;
     }
 
     /// <summary>解析 usage 字段（兼容 int/long/double 与 input_tokens/output_tokens、prompt_cache_hit_tokens 等变体）。</summary>

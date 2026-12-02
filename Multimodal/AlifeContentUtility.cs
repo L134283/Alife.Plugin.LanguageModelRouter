@@ -71,6 +71,17 @@ public static class AlifeContentUtility
                     return Task.CompletedTask;
                 }
 
+                // 已被保留策略移出上下文的媒体：拒绝 AI 凭聊天记录里残留的链接自动再加载回来。
+                // 否则"保留 N 轮后移除"形同虚设——AI 看到占位就会再 LoadImage 一次，图片立刻回到上下文。
+                // 例外：用户本轮重新发送了同一个链接/路径。
+                if (MediaHygiene.IsExpired(pathOrUrl) && WasResentByUser(executor, pathOrUrl) == false)
+                {
+                    string kind = protocolTypeName == "input_audio" ? "音频" : protocolTypeName == "video_url" ? "视频" : "图片";
+                    chatBot.Poke($"这张{kind}已按保留设置从上下文中移除，不会再自动加载。如果用户确实需要再看，请让用户重新发送一次，不要凭记忆描述它的细节。");
+                    Console.WriteLine($"[灵枢] 已阻止重复加载到期媒体：{ShortenUrl(pathOrUrl)}");
+                    return Task.CompletedTask;
+                }
+
                 // 常驻需要面板开关授权（对齐官方 enabledPersistentContentTypes）；未授权时降级为临时，不打断流程
                 bool persistentRequested = ResolvePersistentRequested(context);
                 bool persistent = persistentRequested && config != null && config.EnablePersistentMedia;
@@ -86,6 +97,17 @@ public static class AlifeContentUtility
                 return Task.CompletedTask;
             }
         };
+    }
+
+    /// <summary>用户本轮消息里是否带着同一个链接/路径（带着 = 用户重新发送了，允许再加载）。</summary>
+    static bool WasResentByUser(IMultimodalExecutor executor, string pathOrUrl)
+    {
+        string source = MediaHygiene.NormalizeSource(pathOrUrl);
+        if (source.Length == 0)
+            return true;
+
+        string? current = executor.GetCurrentUserMessageText();
+        return current != null && MediaHygiene.NormalizeSource(current).Contains(source, StringComparison.Ordinal);
     }
 
     /// <summary>后台任务：解析链接 / 校验文件 → 读入内容 → 追加一条消息并触发一次正常对话。</summary>
@@ -139,6 +161,8 @@ public static class AlifeContentUtility
             }
 
             KernelContent content = fileToContent(localPath, persistent);
+            // 记下来源：媒体到期被剥离时据此识别，避免 AI 用聊天记录里的同一链接把它再加载回来
+            content.Metadata = MediaHygiene.WithSource(content.Metadata, pathOrUrl);
             StartContentChat(chatBot, content, persistent, keepRounds);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

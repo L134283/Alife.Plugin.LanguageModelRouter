@@ -61,10 +61,20 @@ public partial class LanguageModelRouter
 
     void ClearPendingCommand() => Interlocked.Exchange(ref pendingCommandRaw, 0);
 
+    /// <summary>待静默标记：本轮消息来自"已关闭接收"的群，由 ChatSend 设置、ChatStreamingAsync 取走。</summary>
+    int pendingSilentGroupRound;
+
+    void SetPendingSilentGroupRound() => Interlocked.Exchange(ref pendingSilentGroupRound, 1);
+
+    bool TakePendingSilentGroupRound() => Interlocked.Exchange(ref pendingSilentGroupRound, 0) == 1;
+
+    void ClearPendingSilentGroupRound() => Interlocked.Exchange(ref pendingSilentGroupRound, 0);
+
     // ──── 拦截 ────
 
     /// <summary>
     /// ChatSend 过滤器：命中命令就改写这条消息的内容（或返回原命令文本），从来不让命令文本进入模型上下文。
+    /// 消息来自"已关闭接收"的群时，除命令（用于恢复）外一律静默：本轮不请求模型、不进上下文。
     /// 任何异常都退化为"当普通文本处理"，绝不因为命令功能影响正常对话。
     /// </summary>
     string OnChatSendCommandFilter(string message)
@@ -75,10 +85,18 @@ public partial class LanguageModelRouter
                 return message;
 
             LanguageModelRouterConfig cfg = Configuration;
-            if (cfg == null || cfg.EnableCustomCommands == false)
+            if (cfg == null)
                 return message;
 
             cfg.EnsureCommandRules();
+
+            // 被关闭接收的群：先照常走命令识别（这样在群里发 /开启群聊信息接收 仍能恢复），其余消息静默
+            bool mutedGroup = cfg.EnableGroupMute
+                && CommandParser.ParseGroupId(message) is { } mutedId
+                && cfg.IsGroupMuted(mutedId);
+
+            if (cfg.EnableCustomCommands == false)
+                return PassThrough(mutedGroup, message);
 
             List<string> triggers = CollectTriggers(cfg);
 
@@ -90,21 +108,28 @@ public partial class LanguageModelRouter
             if (match.Success == false || match.Trigger == null)
             {
                 LogCommandMiss(message, triggers);
-                return message;
+                return PassThrough(mutedGroup, message);
             }
 
             CommandRule? rule = FindRule(cfg, match.Trigger);
             if (rule == null)
-                return message;
+                return PassThrough(mutedGroup, message);
+
+            // 带了数字后缀、但这个动作不接参数（如 /重新生成123）：不是命令，当普通文本
+            if (match.Argument != null && CommandParser.AcceptsNumericArgument(rule.Action) == false)
+                return PassThrough(mutedGroup, message);
 
             if (IsCommandSenderAllowed(cfg, match.IsQqContext, match.SenderQq) == false)
-                return message; // 非主人 / 未配置主人 QQ：当普通文本交给 AI，不执行
+                return PassThrough(mutedGroup, message); // 非主人 / 未配置主人 QQ：当普通文本交给 AI，不执行
 
             if (ChatBot.IsChatHistoryOccupied)
             {
                 Console.WriteLine("[灵枢] 命令已跳过：对话历史正被其它环节占用，请稍后再试");
-                return message;
+                return PassThrough(mutedGroup, message);
             }
+
+            if (IsGroupMuteAction(rule.Action))
+                return ApplyGroupMuteCommand(cfg, rule, match, message);
 
             if (rule.Action == CommandAction.DeleteLastRound)
             {
@@ -112,7 +137,7 @@ public partial class LanguageModelRouter
                 if (removed <= 0)
                 {
                     Console.WriteLine($"[灵枢] {rule.Trigger} 未执行：{reason}");
-                    return message;
+                    return PassThrough(mutedGroup, message);
                 }
 
                 SetPendingCommand(CommandAction.DeleteLastRound);
@@ -125,7 +150,7 @@ public partial class LanguageModelRouter
             if (resend == null)
             {
                 Console.WriteLine($"[灵枢] {rule.Trigger} 未执行：{why}");
-                return message;
+                return PassThrough(mutedGroup, message);
             }
 
             SetCommandNotice(ParseCommandNotice(message), CommandAction.Regenerate);
@@ -137,6 +162,114 @@ public partial class LanguageModelRouter
             Console.WriteLine($"[灵枢] 命令处理失败，已按普通消息处理：{e.Message}");
             return message;
         }
+    }
+
+    /// <summary>命令未命中/未执行时的出口：来自已关闭接收的群就静默，否则原样放行。</summary>
+    string PassThrough(bool mutedGroup, string message)
+    {
+        if (mutedGroup == false)
+            return message;
+
+        SetPendingSilentGroupRound();
+        return message;
+    }
+
+    /// <summary>
+    /// 移除"已关闭接收的群"这一轮的消息，保证它不进入上下文。
+    /// 只在 pendingSilentGroupRound 已设置时调用；末尾不是群聊用户消息（或属于受保护内容）时为避免误删一律保留。
+    /// </summary>
+    void RemoveTrailingMutedGroupMessage(ChatHistory history)
+    {
+        if (history.Count == 0)
+            return;
+
+        ChatMessageContent last = history[^1];
+        if (last.Role != AuthorRole.User || IsProtectedMessage(last))
+        {
+            Console.WriteLine("[灵枢][群聊免打扰] 本轮消息未能确认是可移除的群聊消息，为避免误删已保留");
+            return;
+        }
+
+        if (CommandParser.ParseGroupId(last.Content) == null)
+        {
+            Console.WriteLine("[灵枢][群聊免打扰] 本轮消息不是群聊消息，未移除");
+            return;
+        }
+
+        history.RemoveAt(history.Count - 1);
+        Console.WriteLine($"[灵枢] 已忽略被关闭接收的群的消息（本轮不请求模型）：{CommandParser.ParseGroupId(last.Content)}");
+    }
+
+    // ──── 群聊消息免打扰 ────
+
+    static bool IsGroupMuteAction(CommandAction action)
+        => action is CommandAction.MuteAllGroups or CommandAction.MuteGroup or CommandAction.UnmuteAllGroups or CommandAction.UnmuteGroup;
+
+    /// <summary>
+    /// /关闭群聊信息接收[群号]、/开启群聊信息接收[群号]：改状态、落盘，并把本轮标记为纯命令轮（不请求模型）。
+    /// 带群号 → 只作用于该群；不带群号时，在群里发出的命令作用于当前群，私聊/桌面则作用于所有群。
+    /// </summary>
+    string ApplyGroupMuteCommand(LanguageModelRouterConfig cfg, CommandRule rule, CommandParser.Result match, string rawMessage)
+    {
+        if (cfg.EnableGroupMute == false)
+        {
+            Console.WriteLine("[灵枢] 群聊消息免打扰未开启，命令未执行（可在面板「群聊消息免打扰」里开启）");
+            return rawMessage;
+        }
+
+        bool mute = rule.Action is CommandAction.MuteAllGroups or CommandAction.MuteGroup;
+
+        string? groupId = match.Argument;
+        if (string.IsNullOrEmpty(groupId) && rule.Action is CommandAction.MuteGroup or CommandAction.UnmuteGroup)
+            groupId = CommandParser.ParseGroupId(rawMessage);
+
+        string result = ApplyGroupMute(cfg, mute, groupId);
+        Console.WriteLine($"[灵枢] {rule.Trigger}{match.Argument} → {result}");
+
+        SetPendingCommand(rule.Action);
+        SetCommandNotice(ParseCommandNotice(rawMessage), rule.Action, result);
+        return rule.Trigger + (match.Argument ?? ""); // 仅用于对话看板显示，随后在 ChatStreamingAsync 移除
+    }
+
+    /// <summary>
+    /// 修改群聊接收状态并落盘，返回给用户看的结果文案。groupId 为空 = 所有群。
+    /// 关闭"所有群"后想单独恢复某个群是不可能的（整体处于关闭），此时提示先整体恢复。
+    /// </summary>
+    string ApplyGroupMute(LanguageModelRouterConfig cfg, bool mute, string? groupId)
+    {
+        string id = CommandParser.NormalizeQq(groupId);
+        cfg.MutedGroupIds ??= new List<string>();
+
+        if (id.Length == 0)
+        {
+            cfg.MuteAllGroups = mute;
+            if (mute == false)
+                cfg.MutedGroupIds.Clear(); // 恢复所有群 = 连同单独关闭的一起恢复
+
+            SaveConfig();
+            OnGroupMuteChanged?.Invoke();
+            return mute ? "✅已关闭所有群聊的消息接收（私聊不受影响）" : "✅已恢复所有群聊的消息接收";
+        }
+
+        if (mute)
+        {
+            if (cfg.MutedGroupIds.Contains(id) == false)
+                cfg.MutedGroupIds.Add(id);
+        }
+        else
+        {
+            cfg.MutedGroupIds.Remove(id);
+            if (cfg.MuteAllGroups)
+            {
+                SaveConfig();
+                OnGroupMuteChanged?.Invoke();
+                return $"⚠️当前处于「关闭所有群聊」状态，单独恢复群 {id} 不会生效，请先发送 /开启群聊信息接收";
+            }
+        }
+
+        SaveConfig();
+        OnGroupMuteChanged?.Invoke();
+        return mute ? $"✅已关闭群 {id} 的消息接收" : $"✅已恢复群 {id} 的消息接收";
     }
 
     static List<string> CollectTriggers(LanguageModelRouterConfig cfg)

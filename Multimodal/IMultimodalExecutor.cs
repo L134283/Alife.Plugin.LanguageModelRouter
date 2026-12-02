@@ -21,4 +21,10 @@ public interface IMultimodalExecutor
     /// N = 开启限制，临时查看也不立刻删除，而是留满 N 轮后由序列化层自动剥离。
     /// </summary>
     int? GetMediaKeepRounds();
+
+    /// <summary>
+    /// 本轮的用户消息原文（用于判断用户是否在本轮重新发送了某个媒体链接/路径）。
+    /// 取不到时返回 null。
+    /// </summary>
+    string? GetCurrentUserMessageText();
 }

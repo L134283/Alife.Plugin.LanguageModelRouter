@@ -1352,6 +1352,8 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
         if (!_subscribed)
         {
             LanguageModelRouter.OnGroupChanged += OnGroupChangedHandler;
+            // 指令 / AI 函数修改群聊接收状态后刷新面板显示
+            LanguageModelRouter.OnGroupMuteChanged += OnGroupChangedHandler;
             _subscribed = true;
         }
     }
@@ -1365,6 +1367,7 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
         if (_subscribed)
         {
             LanguageModelRouter.OnGroupChanged -= OnGroupChangedHandler;
+            LanguageModelRouter.OnGroupMuteChanged -= OnGroupChangedHandler;
             _subscribed = false;
         }
     }
@@ -1525,6 +1528,10 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
         // === 自定义命令 ===
         BlockTitle(b, "自定义命令", "默认关闭 · QQ 环境只认主人");
         AddCommandSection(b);
+
+        // === 群聊消息免打扰 ===
+        BlockTitle(b, "群聊消息免打扰", "和 AI 说一句就能不看某个群 · 不影响私聊");
+        AddGroupMuteSection(b);
 
         // === 容灾与思考 ===
         BlockTitle(b, "容灾与思考", "默认设置即可，进阶项已折叠");
@@ -2323,7 +2330,7 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
             CompactSwitch(b, "commandEchoCheck", Configuration.CommandEcho,
                 v => Configuration.CommandEcho = v,
                 "命令执行后发一条提示",
-                "桌面显示「✅已重新生成 / ✅已删除最新一轮对话」气泡；QQ 环境由插件直接发一条消息（私聊发私聊、群聊发当前群）。仅提示，不进入上下文");
+                "桌面显示「✅已重新生成 / ✅已删除最新一轮对话 / ✅已关闭群聊消息接收」气泡；QQ 环境由插件直接发一条消息（私聊发私聊、群聊发当前群）。仅提示，不进入上下文");
 
             Configuration.EnsureCommandRules();
             for (int i = 0; i < Configuration.CommandRules.Count; i++)
@@ -2376,16 +2383,30 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
         b.AddAttribute(_seq++, "ValueChanged", EventCallback.Factory.Create<string>(this, v => rule.Trigger = v ?? ""));
         b.CloseComponent();
 
-        AddSwitchBtn(b, "重新生成", rule.Action == CommandAction.Regenerate, true, () =>
+        if (rule.Action >= CommandAction.MuteAllGroups)
         {
-            rule.Action = CommandAction.Regenerate;
-            StateHasChanged();
-        });
-        AddSwitchBtn(b, "删除上一轮", rule.Action == CommandAction.DeleteLastRound, true, () =>
+            // 群聊免打扰类命令：动作由触发词决定（带群号后缀 = 只作用于该群），不提供切换
+            b.OpenElement(_seq++, "span");
+            b.AddAttribute(_seq++, "class", "ls-note");
+            b.AddAttribute(_seq++, "style", "flex:1;min-width:150px;");
+            b.AddContent(_seq++, rule.Action is CommandAction.MuteAllGroups or CommandAction.MuteGroup
+                ? "动作：关闭群聊消息接收（后面加群号 = 只关这个群）"
+                : "动作：恢复群聊消息接收（后面加群号 = 只恢复这个群）");
+            b.CloseElement();
+        }
+        else
         {
-            rule.Action = CommandAction.DeleteLastRound;
-            StateHasChanged();
-        });
+            AddSwitchBtn(b, "重新生成", rule.Action == CommandAction.Regenerate, true, () =>
+            {
+                rule.Action = CommandAction.Regenerate;
+                StateHasChanged();
+            });
+            AddSwitchBtn(b, "删除上一轮", rule.Action == CommandAction.DeleteLastRound, true, () =>
+            {
+                rule.Action = CommandAction.DeleteLastRound;
+                StateHasChanged();
+            });
+        }
         AddSwitchBtn(b, "✕", false, true, () =>
         {
             Configuration.CommandRules.RemoveAt(index);
@@ -2393,6 +2414,39 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
         });
 
         b.CloseElement();
+    }
+
+    // ==================== 群聊消息免打扰 ====================
+
+    void AddGroupMuteSection(RenderTreeBuilder b)
+    {
+        var cfg = Configuration!;
+        cfg.MutedGroupIds ??= new List<string>();
+
+        CompactSwitch(b, "groupMuteCheck", cfg.EnableGroupMute,
+            v => cfg.EnableGroupMute = v,
+            "启用群聊消息免打扰",
+            "开启后可以直接和 AI 说「关闭所有群聊信息接收」「关闭 123456 群聊信息接收」「恢复群聊消息」；被关闭的群，消息不再进入上下文、不回复，私聊不受影响");
+
+        if (cfg.EnableGroupMute == false)
+            return;
+
+        CompactSwitch(b, "muteAllGroupsCheck", cfg.MuteAllGroups,
+            v => cfg.MuteAllGroups = v,
+            "关闭所有群聊消息接收", "等同于对 AI 说「关闭所有群聊信息接收」；关掉这个开关即可整体恢复");
+
+        AddInput(b, "单独关闭的群号（逗号分隔）", string.Join(",", cfg.MutedGroupIds), v =>
+        {
+            cfg.MutedGroupIds = (v ?? "")
+                .Split(new[] { ',', '，', ' ', ';' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(CommandParser.NormalizeQq)
+                .Where(id => id.Length > 0)
+                .Distinct()
+                .ToList();
+        });
+        Note(b, "这些群的消息会被忽略，其它群照常；群号就是群聊消息开头 [群聊消息(群号,群名)] 里的那串数字");
+
+        Note(b, "指令（需先打开「启用自定义命令」，QQ 环境只认主人）：/关闭群聊信息接收 · /关闭群聊信息接收<群号> · /开启群聊信息接收 · /开启群聊信息接收<群号>");
     }
 
     // ==================== Auto Failover Toggle ====================

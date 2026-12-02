@@ -62,6 +62,9 @@ public partial class LanguageModelRouter(
     /// <summary>渠道切换通知（静态委托，UI 订阅后刷新显示）。</summary>
     internal static Action? OnGroupChanged;
 
+    /// <summary>群聊接收状态变化通知（指令或 AI 函数修改后，UI 订阅后刷新显示）。</summary>
+    internal static Action? OnGroupMuteChanged;
+
     /// <summary>思考请求记事本：XmlFunctionCaller/QChat/音频监听等框架模块通过 <see cref="GetThinkingRequester"/>
     /// 租用/归还"需要思考"的标记。智能思考切换开启后，本模块据此决定走思考还是非思考模式。</summary>
     readonly OccupationNotepad thinkingRequester = new();
@@ -147,6 +150,9 @@ public partial class LanguageModelRouter(
     /// 临时查看据此决定媒体消息是立刻删除，还是留在上下文里由序列化层在 N 轮后自动剥离。
     /// </summary>
     int? IMultimodalExecutor.GetMediaKeepRounds() => GetPrimaryGroup(Configuration)?.MediaKeepRounds;
+
+    /// <summary>本轮的用户消息原文：Load 系函数据此判断"用户这一轮是否重新发了同一个链接"。</summary>
+    string? IMultimodalExecutor.GetCurrentUserMessageText() => currentUserMessage;
 
     /// <summary>当前即将服务请求的渠道组是否开启了指定内容类型（= 容灾起始组）。</summary>
     internal bool IsCurrentGroupContentTypeEnabled(string protocolTypeName)
@@ -277,6 +283,7 @@ public partial class LanguageModelRouter(
     {
         UnsubscribeCommandInterceptor();
         ClearPendingCommand();
+        ClearPendingSilentGroupRound();
 
         if (registeredHandler != null)
         {
@@ -322,12 +329,23 @@ public partial class LanguageModelRouter(
 
         try
         {
-            // 纯命令轮（/删除最新一轮对话）：上下文已在拦截阶段改好，这里不请求模型、不写历史、不计用量
-            if (TakePendingCommand() == CommandAction.DeleteLastRound)
+            // 已关闭接收的群：本轮消息不进上下文、不请求模型、不回复（私聊不受影响）
+            if (TakePendingSilentGroupRound())
+            {
+                ClearPendingCommand();
+                RemoveTrailingMutedGroupMessage(history);
+                return new ChatResult { AIMessage = NoOpAIMessage, AIThinking = "", Exception = null };
+            }
+
+            // 纯命令轮（/删除最新一轮对话、/关闭|开启群聊信息接收）：状态已在拦截阶段改好，
+            // 这里不请求模型、不写历史、不计用量
+            CommandAction? pendingCommand = TakePendingCommand();
+            if (pendingCommand == CommandAction.DeleteLastRound
+                || (pendingCommand is { } pendingAction && IsGroupMuteAction(pendingAction)))
             {
                 RemoveTrailingCommandMessage(history);
-                if (notice is { } deleteNotice)
-                    await EmitCommandNoticeAsync(deleteNotice, CommandAction.DeleteLastRound, textReceived);
+                if (notice is { } commandNotice)
+                    await EmitCommandNoticeAsync(commandNotice, noticeAction, textReceived);
 
                 // 注意：不能返回空 AIMessage。官方「消息过滤」插件有内置规则「调用丢失验证」
                 // （输出必须匹配 <.*>），空输出会被判为格式错误 → Poke 一条更正 → Poke 又会自动开一轮模型对话，
@@ -374,6 +392,7 @@ public partial class LanguageModelRouter(
         finally
         {
             ClearPendingCommand();
+            ClearPendingSilentGroupRound();
             ClearCommandNotice();
         }
 
@@ -760,7 +779,8 @@ public partial class LanguageModelRouter(
         {
             ["model"] = group.ModelId,
             ["messages"] = OpenAIChatProtocol.SerializeHistory(
-                history, allowImageVideo, allowAudio, allowPersistentMedia, keepMediaRounds, out mediaIncluded),
+                history, allowImageVideo, allowAudio, allowPersistentMedia, keepMediaRounds,
+                out mediaIncluded, out int expiredMediaCount),
             ["stream"] = true,
             // 主动索取用量：多数兼容端点支持，官方插件未设置导致统计长期为 0
             ["stream_options"] = new JsonObject { ["include_usage"] = true }
@@ -786,7 +806,7 @@ public partial class LanguageModelRouter(
             ApplyNonThinkingBody(payload, group.ExtraBodyNotThinking);
 
         if (Configuration?.DebugLogPayload == true)
-            LogPayloadSummary(group, history, mediaIncluded, allowImageVideo, allowAudio);
+            LogPayloadSummary(group, history, mediaIncluded, allowImageVideo, allowAudio, expiredMediaCount);
 
         HttpRequestMessage request = new(HttpMethod.Post, OpenAIChatProtocol.CreateChatCompletionsUri(group.Endpoint))
         {
@@ -1111,8 +1131,22 @@ public partial class LanguageModelRouter(
                 .Select(g => g.MediaKeepRounds!.Value)
                 .ToList();
             if (keepRoundLimits.Count > 0)
-                sb.AppendLine($"媒体只保留最近约 {keepRoundLimits.Max()} 轮：更早的图片/视频/音频会自动从上下文中移除。"
-                    + "如果用户问到较早的内容而你已看不到原图，请说明看不到，或请用户重新发送，不要凭记忆编造细节。");
+                sb.AppendLine($"媒体只保留最近约 {keepRoundLimits.Max()} 轮：更早的图片/视频/音频会自动从上下文中移除，"
+                    + "上下文里会留下「已从上下文移除」的占位。"
+                    + "看到这种占位就说明你现在看不到原图：不要凭之前的描述假装仍然看得见，也不要再用聊天记录里的旧链接重新 Load（会被拒绝）；"
+                    + "用户确实需要时，请让用户重新发送一次。");
+        }
+
+        if (cfg.EnableGroupMute)
+        {
+            sb.AppendLine();
+            sb.AppendLine("你可以用 SetGroupMute 函数关闭或恢复 QQ 群聊消息的接收（不影响私聊）："
+                + "用户说「关闭所有群聊信息接收」「别看群消息了」时关闭全部；说「关闭某某群的消息」时按群号单独关闭（群号在群聊消息开头的 [群聊消息(群号,群名)] 里）；"
+                + "用户要求恢复时再打开。被关闭的群，之后的消息你都不会再看到。");
+            if (cfg.MuteAllGroups)
+                sb.AppendLine("当前状态：所有群聊的消息接收均已关闭。");
+            else if (cfg.MutedGroupIds is { Count: > 0 })
+                sb.AppendLine($"当前状态：群 {string.Join("、", cfg.MutedGroupIds)} 的消息接收已关闭。");
         }
 
         // 自定义命令刻意不写进提示词：命令由插件在消息进入上下文前拦下，
@@ -1260,6 +1294,47 @@ public partial class LanguageModelRouter(
 
         interactor?.Poke("灵枢：请提供目标组编号（如 2）或组名称（如 deepseek）。");
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// AI 通过对话关闭 / 恢复 QQ 群聊消息的接收（不影响私聊）。
+    /// 例如用户说「关闭所有群聊信息接收」「关闭 24324234 群聊信息接收」「恢复群聊消息」。
+    /// 参数一律按字符串接收：XML 属性值本来就是字符串，避免框架对 bool 转换不一致。
+    /// </summary>
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("关闭或恢复 QQ 群聊消息的接收，不影响私聊。用户说「关闭所有群聊消息」「别看群消息」时：mute=true、groupId 填空字符串；说「关闭某某群的消息」时：mute=true、groupId 填该群的群号（群号见群聊消息开头的 [群聊消息(群号,群名)]）；说「恢复/开启群聊消息」时：mute=false。")]
+    public Task SetGroupMute([Description("目标群号；关闭或恢复所有群时填空字符串")] string? groupId, [Description("true=关闭接收，false=恢复接收")] string? mute)
+    {
+        LanguageModelRouterConfig? cfg = Configuration;
+        if (cfg == null)
+        {
+            interactor?.Poke("灵枢：配置为空，无法修改群聊接收状态。");
+            return Task.CompletedTask;
+        }
+
+        if (cfg.EnableGroupMute == false)
+        {
+            interactor?.Poke("灵枢：「群聊消息免打扰」尚未开启，无法关闭群聊消息接收。请让用户在灵枢面板的「群聊消息免打扰」里打开后再试。");
+            return Task.CompletedTask;
+        }
+
+        string? rawGroup = groupId?.Trim();
+        if (string.IsNullOrEmpty(rawGroup))
+            rawGroup = null;
+
+        // 没给群号、但用户说的是"这个群"，且当前就在群聊里：作用于当前群
+        rawGroup ??= CommandParser.ParseGroupId(currentUserMessage);
+
+        string result = ApplyGroupMute(cfg, ParseMuteFlag(mute), rawGroup);
+        interactor?.Poke(result);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>解析 mute 参数：缺省/"true"/"1"/"关闭" 视为关闭接收；"false"/"0"/"恢复"/"开启" 视为恢复。</summary>
+    static bool ParseMuteFlag(string? mute)
+    {
+        string value = (mute ?? "").Trim().ToLowerInvariant();
+        return value is not ("false" or "0" or "恢复" or "开启" or "no" or "off");
     }
 
     /// <summary>执行切换：写入强制锁定索引并通知 UI/用户（随配置落盘，重启保留）。</summary>

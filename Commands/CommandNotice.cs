@@ -53,10 +53,14 @@ public partial class LanguageModelRouter
         return new CommandNotice(target.IsQq, target.IsGroup, target.Id);
     }
 
-    void SetCommandNotice(CommandNotice notice, CommandAction action)
+    /// <summary>动作执行结果文案（群聊免打扰指令的提示随目标群变化，因此单独保存；为空时用默认文案）。</summary>
+    string? pendingCommandNoticeText;
+
+    void SetCommandNotice(CommandNotice notice, CommandAction action, string? text = null)
     {
         pendingCommandNotice = notice;
         pendingNoticeAction = action;
+        pendingCommandNoticeText = text;
     }
 
     CommandNotice? TakeCommandNotice(out CommandAction action)
@@ -67,11 +71,19 @@ public partial class LanguageModelRouter
         return notice;
     }
 
-    void ClearCommandNotice() => pendingCommandNotice = null;
+    void ClearCommandNotice()
+    {
+        pendingCommandNotice = null;
+        pendingCommandNoticeText = null;
+    }
 
     /// <summary>提示文案。</summary>
     static string GetCommandNoticeText(CommandAction action)
-        => action == CommandAction.Regenerate ? "✅已重新生成" : "✅已删除最新一轮对话";
+        => action == CommandAction.Regenerate ? "✅已重新生成"
+        : action == CommandAction.DeleteLastRound ? "✅已删除最新一轮对话"
+        : action is CommandAction.MuteAllGroups or CommandAction.MuteGroup ? "✅已关闭群聊消息接收"
+        : action is CommandAction.UnmuteAllGroups or CommandAction.UnmuteGroup ? "✅已恢复群聊消息接收"
+        : "✅已执行";
 
     /// <summary>
     /// 发射提示：桌面（对话气泡，仅界面提示、不进上下文）+ QQ（插件直接发送）。
@@ -82,7 +94,8 @@ public partial class LanguageModelRouter
         if (cfg != null && cfg.CommandEcho == false)
             return Task.CompletedTask;
 
-        string text = GetCommandNoticeText(action);
+        string text = pendingCommandNoticeText ?? GetCommandNoticeText(action);
+        pendingCommandNoticeText = null;
         Console.WriteLine($"[灵枢] 命令提示：{text}（{(notice.IsQq ? (notice.IsGroup ? "QQ 群聊" : "QQ 私聊") : "桌面")}）");
 
         // 桌面：作为本轮输出的一部分显示（不会写入对话历史）

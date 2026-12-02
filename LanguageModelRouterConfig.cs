@@ -13,7 +13,19 @@ public enum CommandAction
     Regenerate = 0,
 
     /// <summary>删除最新一轮对话：从上下文里删掉上一轮（AI 回复 + 用户消息），本轮不请求模型。</summary>
-    DeleteLastRound = 1
+    DeleteLastRound = 1,
+
+    /// <summary>关闭所有 QQ 群聊的消息接收（不影响私聊）。</summary>
+    MuteAllGroups = 2,
+
+    /// <summary>关闭指定 QQ 群的消息接收（群号取命令后缀；没有后缀时取当前群）。</summary>
+    MuteGroup = 3,
+
+    /// <summary>恢复所有 QQ 群聊的消息接收。</summary>
+    UnmuteAllGroups = 4,
+
+    /// <summary>恢复指定 QQ 群的消息接收（群号取命令后缀；没有后缀时取当前群）。</summary>
+    UnmuteGroup = 5
 }
 
 /// <summary>一条自定义命令。</summary>
@@ -180,6 +192,29 @@ public class LanguageModelRouterConfig
     public string OwnerQq { get; set; } = "";                 // 主人 QQ 号：QQ 环境只允许该号触发命令
     public bool RequireOwnerQq { get; set; } = true;          // 是否强制校验主人 QQ（默认开）
 
+    /// <summary>默认指令是否已补齐过。只在升级后补一次，之后用户改名/删除默认指令都不会被重新加回来。</summary>
+    public bool CommandDefaultsMigrated { get; set; } = false;
+
+    // === QQ 群聊消息免打扰（v5.0.4，默认关闭）===
+    // 开启后：① AI 可调用 SetGroupMute 函数关闭/恢复群聊消息接收（"关闭所有群聊消息""关闭 xx 群的消息"）；
+    //        ② /关闭群聊信息接收、/关闭群聊信息接收<群号>、/开启群聊信息接收、/开启群聊信息接收<群号> 指令可用；
+    //        ③ 被关闭的群，其消息不再进入上下文、不请求模型、不回复（私聊不受影响）。
+    public bool EnableGroupMute { get; set; } = false;
+    public bool MuteAllGroups { get; set; } = false;         // 关闭所有群聊消息接收
+    public List<string> MutedGroupIds { get; set; } = new(); // 单独关闭的群号（字符串，兼容前导零/大号）
+
+    /// <summary>某群是否已被关闭消息接收（群号为空时只看"全部关闭"）。</summary>
+    public bool IsGroupMuted(string? groupId)
+    {
+        if (EnableGroupMute == false)
+            return false;
+        if (MuteAllGroups)
+            return true;
+
+        string id = (groupId ?? "").Trim();
+        return id.Length > 0 && MutedGroupIds != null && MutedGroupIds.Contains(id);
+    }
+
     // === 运行时状态（每个桌宠独立，随配置持久化）===
     public int ForcedGroupIndex { get; set; } = -1; // -1=自动容灾, >=0=强制使用 Groups 索引
     public bool AutoFailoverEnabled { get; set; } = true; // 是否启用自动容灾切换
@@ -227,11 +262,15 @@ public class LanguageModelRouterConfig
     public static List<CommandRule> CreateDefaultCommandRules() =>
     [
         new CommandRule { Trigger = "/重新生成", Action = CommandAction.Regenerate, Enabled = true },
-        new CommandRule { Trigger = "/删除最新一轮对话", Action = CommandAction.DeleteLastRound, Enabled = true }
+        new CommandRule { Trigger = "/删除最新一轮对话", Action = CommandAction.DeleteLastRound, Enabled = true },
+        new CommandRule { Trigger = "/关闭群聊信息接收", Action = CommandAction.MuteAllGroups, Enabled = true },
+        new CommandRule { Trigger = "/开启群聊信息接收", Action = CommandAction.UnmuteAllGroups, Enabled = true }
     ];
 
     /// <summary>
-    /// 规范化命令表：表为空时写入默认两条，并把全角斜杠统一成半角。
+    /// 规范化命令表：表为空时写入默认命令，把全角斜杠统一成半角。
+    /// 旧配置缺失的新默认指令只在升级后补一次（CommandDefaultsMigrated），
+    /// 之后不再按触发词比对——否则用户改名或删除某条默认指令后，面板一刷新它就会被重新加回来。
     /// 不做删除/去重（面板里正在编辑的空行不能被打断），空触发词在匹配时自动跳过。
     /// </summary>
     public void EnsureCommandRules()
@@ -239,6 +278,7 @@ public class LanguageModelRouterConfig
         if (CommandRules == null || CommandRules.Count == 0)
         {
             CommandRules = CreateDefaultCommandRules();
+            CommandDefaultsMigrated = true;
             return;
         }
 
@@ -253,6 +293,25 @@ public class LanguageModelRouterConfig
             if (rule.Trigger.IndexOf('／') >= 0)
                 rule.Trigger = rule.Trigger.Replace('／', '/');
         }
+
+        if (CommandDefaultsMigrated)
+            return;
+
+        // 一次性补齐：只补"用户没有同触发词命令"的默认项
+        HashSet<string> existing = new(StringComparer.OrdinalIgnoreCase);
+        foreach (CommandRule rule in CommandRules)
+        {
+            if (rule?.Trigger != null && rule.Trigger.Trim().Length > 0)
+                existing.Add(rule.Trigger.Trim());
+        }
+
+        foreach (CommandRule rule in CreateDefaultCommandRules())
+        {
+            if (existing.Contains(rule.Trigger.Trim()) == false)
+                CommandRules.Add(new CommandRule { Trigger = rule.Trigger, Action = rule.Action, Enabled = rule.Enabled });
+        }
+
+        CommandDefaultsMigrated = true;
     }
 
     /// <summary>是否存在至少一组开启了任意"多模态"（原生多模态或音频输入）的已配置渠道

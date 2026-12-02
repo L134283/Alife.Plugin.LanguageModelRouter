@@ -26,12 +26,14 @@ public static class NativeMultimodalProtocol
     /// keepRounds = null（该组未开启限制）：当轮 + 常驻媒体；
     /// keepRounds = N（该组开启限制）：其后 N 轮内一律发送，超出后连同常驻媒体一起剥离。
     /// 这样即便某次临时媒体没能及时清理，也绝不会在之后每一轮里反复发送、反复被上游拒绝。
+    /// hadExpiredMedia：本条消息里是否有媒体因超出保留窗口被剥离（调用方据此给模型一个明确的"已移除"占位）。
     /// </para>
     /// </summary>
     public static JsonArray? TrySerializeWithMedia(
         ChatMessageContent message, bool allowImageVideo, bool allowAudio, bool allowPersistentMedia,
-        int roundsAgo, int? keepRounds)
+        int roundsAgo, int? keepRounds, out bool hadExpiredMedia)
     {
+        hadExpiredMedia = false;
         JsonArray parts = new();
         bool hasMedia = false;
         bool hasTextPart = false;
@@ -57,7 +59,16 @@ public static class NativeMultimodalProtocol
 
             // 保留窗口之外的历史媒体：不再随请求发送（降级为占位文本由纯文本通道处理）
             if (MediaHygiene.ShouldSendMedia(item, roundsAgo, keepRounds, allowPersistentMedia) == false)
+            {
+                // 历史媒体到期被剥离：记下来源。聊天记录里往往还留着图片链接，
+                // 不记的话 AI 看到占位后会再次 LoadImage 把同一张图加载回来，等于从未移除。
+                if (roundsAgo > 0)
+                {
+                    MediaHygiene.NoteExpired(MediaHygiene.GetSource(item));
+                    hadExpiredMedia = true;
+                }
                 continue;
+            }
 
             try
             {
@@ -129,6 +140,16 @@ public static class NativeMultimodalProtocol
 
         return placeholder;
     }
+
+    /// <summary>
+    /// 媒体到期被剥离后、消息本身没有任何正文时使用的占位：明确告诉模型"图已经不在了"，
+    /// 避免它把普通的 [图片] 误当成"还能看到"而去描述甚至重新加载。
+    /// </summary>
+    public static string ExpiredMediaPlaceholder(string placeholder)
+        => $"{placeholder}已从上下文移除，现在无法查看；需要时请让用户重新发送";
+
+    /// <summary>媒体到期被剥离、但消息里还有其它正文时追加在末尾的说明。</summary>
+    public const string ExpiredMediaSuffix = "\n（这条消息里的图片/视频/音频已从上下文移除，现在无法查看）";
 
     /// <summary>按协议名判断该媒体类型在目标组是否被允许：音频独立开关，其余看原生多模态总开关。</summary>
     public static bool IsAllowed(string protocolTypeName, bool allowImageVideo, bool allowAudio)

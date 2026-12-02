@@ -21,8 +21,16 @@ namespace Alife.Plugin.LanguageModelRouter;
 /// </remarks>
 public static class CommandParser
 {
-    /// <summary>解析结果。</summary>
-    public readonly record struct Result(bool Success, string? Trigger, string? SenderQq, bool IsQqContext);
+    /// <summary>解析结果。Argument：紧跟在触发词后面的纯数字后缀（如「/关闭群聊信息接收123456」里的 123456），没有则为 null。</summary>
+    public readonly record struct Result(bool Success, string? Trigger, string? SenderQq, bool IsQqContext, string? Argument = null);
+
+    /// <summary>桌面端可能带的自定义"说话人标签"前缀，如「主人：/重新生成」「User:/r」。
+    /// 聊天窗口的发言方标记可由用户自定义，形状不可穷举，因此只认"不含空格的短标签 + 冒号"这一种。</summary>
+    static readonly Regex DesktopLabelPrefixRegex = new(@"^[^\s:：\[\]（）()]{1,24}\s*[:：]\s*", RegexOptions.Compiled);
+
+    /// <summary>该动作是否允许在触发词后带数字参数（群聊免打扰指令用群号后缀指定目标群）。</summary>
+    public static bool AcceptsNumericArgument(CommandAction action)
+        => action is CommandAction.MuteGroup or CommandAction.UnmuteGroup or CommandAction.MuteAllGroups or CommandAction.UnmuteAllGroups;
 
     /// <summary>一条解析出来的正文行：Qq=说话人（QQ 环境），Content=去掉外壳后的正文。</summary>
     readonly record struct ContentLine(string? Qq, string Content);
@@ -112,18 +120,40 @@ public static class CommandParser
             ContentLine line = lines[index];
 
             string normalized = line.Content.Replace('／', '/').Trim();
+
+            // 桌面端：命令前面可能带着用户自定义的说话人标签（如「主人：/r」），先把这种短标签剥掉
+            if (line.Qq == null && normalized.Length > 0 && normalized[0] != '/')
+            {
+                string unlabeled = DesktopLabelPrefixRegex.Replace(normalized, "");
+                if (unlabeled != normalized)
+                    normalized = unlabeled.Trim();
+            }
+
             if (normalized.Length <= 1 || normalized[0] != '/')
                 continue;
 
             string? matched = null;
+            string? argument = null;
             foreach (string trigger in triggers)
             {
                 if (string.IsNullOrWhiteSpace(trigger))
                     continue;
 
-                if (string.Equals(normalized, trigger.Trim(), StringComparison.OrdinalIgnoreCase))
+                string trimmedTrigger = trigger.Trim();
+
+                if (string.Equals(normalized, trimmedTrigger, StringComparison.OrdinalIgnoreCase))
                 {
                     matched = trigger;
+                    break;
+                }
+
+                // 「触发词 + 纯数字」：如 /关闭群聊信息接收123456，数字部分作为参数交给动作处理
+                if (normalized.Length > trimmedTrigger.Length
+                    && normalized.StartsWith(trimmedTrigger, StringComparison.OrdinalIgnoreCase)
+                    && IsAllDigits(normalized[trimmedTrigger.Length..]))
+                {
+                    matched = trigger;
+                    argument = normalized[trimmedTrigger.Length..];
                     break;
                 }
             }
@@ -134,8 +164,10 @@ public static class CommandParser
             // 严格校验：这条消息里不能还有别的内容
             if (line.Qq == null)
             {
-                // 桌面/其他来源：整条消息只能有这一行正文
-                if (lines.Count != 1)
+                // 桌面/其他来源：命令必须是整条消息的第一行正文。
+                // 其后如果还有内容，一律当作框架/插件追加的说明（形状不可穷举），不影响命令识别——
+                // 桌面端命令"不被判定为指令"多半就是这些追加文案造成的。QQ 环境仍保持严格。
+                if (index != 0 && lines.Count != 1)
                     continue;
             }
             else
@@ -157,10 +189,37 @@ public static class CommandParser
                     continue;
             }
 
-            return new Result(true, matched, line.Qq, isQq);
+            return new Result(true, matched, line.Qq, isQq, argument);
         }
 
         return new Result(false, null, null, isQq);
+    }
+
+    /// <summary>解析群聊消息头部的群号：[群聊消息(123456,群名)]，不是群聊消息返回 null。</summary>
+    public static string? ParseGroupId(string? message)
+    {
+        if (string.IsNullOrEmpty(message))
+            return null;
+
+        Match match = SourceTagRegex.Match(message);
+        if (match.Success == false || match.Groups["kind"].Value != "群聊")
+            return null;
+
+        string id = match.Groups["id"].Value;
+        return id.Length > 0 ? id : null;
+    }
+
+    static bool IsAllDigits(string value)
+    {
+        if (value.Length == 0)
+            return false;
+
+        foreach (char c in value)
+        {
+            if (c < '0' || c > '9')
+                return false;
+        }
+        return true;
     }
 
     /// <summary>
