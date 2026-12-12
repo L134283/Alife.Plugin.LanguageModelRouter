@@ -19,6 +19,9 @@ public partial class LanguageModelRouter
     /// <summary>单条命令最多允许删除的消息条数（硬上限，防止误删大段上下文）。</summary>
     const int MaxCommandDeleteMessages = 8;
 
+    /// <summary>框架的「系统推送消息」标记：运行时取框架常量，框架哪天改了名字也不用改插件。</summary>
+    static string PokeTag => Alife.Framework.ChatBot.PokeMessageTag;
+
     /// <summary>
     /// 命令轮的"占位输出"：只在 ChatResult 里返回，不写历史、不发给上游。
     /// 官方「消息过滤」插件的「调用丢失验证」规则要求输出里含 &lt;...&gt;，
@@ -104,7 +107,8 @@ public partial class LanguageModelRouter
             IReadOnlyList<string>? wrapperTexts =
                 message.Contains('/') || message.Contains('／') ? GetKnownWrapperTexts() : null;
 
-            CommandParser.Result match = CommandParser.Find(message, triggers, wrapperTexts);
+            CommandParser.Result match = CommandParser.Find(
+                message, triggers, wrapperTexts, PokeTag, GetExtraWrapperRules());
             if (match.Success == false || match.Trigger == null)
             {
                 LogCommandMiss(message, triggers);
@@ -359,7 +363,7 @@ public partial class LanguageModelRouter
             }
 
             // 重发正文：剔除时间戳、[源(...)]、系统推送块与已知追加提示词；清理后若为空则退回原文
-            resend = CommandParser.ExtractUserText(text, wrapperTexts) ?? text.Trim();
+            resend = CommandParser.ExtractUserText(text, wrapperTexts, PokeTag, GetExtraWrapperRules()) ?? text.Trim();
             history.RemoveRange(index, history.Count - index);
         }, "灵枢：重新生成");
 
@@ -463,7 +467,8 @@ public partial class LanguageModelRouter
         IReadOnlyList<string>? wrapperTexts =
             last.Content?.Contains('/') == true ? GetKnownWrapperTexts() : null;
 
-        if (CommandParser.Find(last.Content, CollectTriggers(cfg), wrapperTexts).Success == false)
+        if (CommandParser.Find(
+            last.Content, CollectTriggers(cfg), wrapperTexts, PokeTag, GetExtraWrapperRules()).Success == false)
         {
             string environment = CommandParser.IsQqContext(last.Content ?? "") ? "QQ" : "桌面";
             Console.WriteLine($"[灵枢][命令诊断] 命令轮的消息未能确认是命令，为避免误删已保留（{environment}）");
@@ -474,9 +479,33 @@ public partial class LanguageModelRouter
         Console.WriteLine("[灵枢] 已移除命令轮的消息，命令不会进入上下文");
     }
 
+    // ──── 附加外壳规则（面板可配） ────
+
+    /// <summary>
+    /// 面板「附加外壳规则」拆成行。框架/插件又给用户消息加新壳时，用户补一条规则即可，
+    /// 不必等插件发版：`re:正则` 走正则，其余按文本原样删除。
+    /// </summary>
+    List<string>? GetExtraWrapperRules()
+    {
+        string raw = Configuration?.ExtraWrapperRules ?? "";
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        List<string> rules = new();
+        foreach (string line in raw.Split('\n'))
+        {
+            string rule = line.Trim().TrimEnd('\r');
+            if (rule.Length > 0 && rule.StartsWith("//", StringComparison.Ordinal) == false)
+                rules.Add(rule);
+        }
+
+        return rules.Count > 0 ? rules : null;
+    }
+
     /// <summary>
     /// 命令识别失败的诊断日志：只在"消息里明明出现了命令字样"时打印一行，
     /// 用来看清框架/插件到底往消息里加了什么外壳（命令行本身必须单独成行）。
+    /// 同时把原文留存到 Temp 下的 lmr-command-miss.log，面板可查看，方便框架换壳后按数据修。
     /// </summary>
     static void LogCommandMiss(string message, List<string> triggers)
     {
@@ -486,6 +515,7 @@ public partial class LanguageModelRouter
         string preview = message.Length <= 400 ? message : message[..400] + "…";
         preview = preview.Replace("\r", "").Replace("\n", "\\n");
         Console.WriteLine($"[灵枢][命令诊断] 消息里出现了命令字样但未被识别（命令必须单独成行）：{preview}");
+        CommandMissLog.Append(message);
     }
 
     // ──── 发起人校验 ────

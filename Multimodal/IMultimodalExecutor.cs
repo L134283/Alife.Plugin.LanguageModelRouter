@@ -27,4 +27,10 @@ public interface IMultimodalExecutor
     /// 取不到时返回 null。
     /// </summary>
     string? GetCurrentUserMessageText();
+
+    /// <summary>
+    /// 把一条待查看媒体加入"本轮待查看"队列：同一轮里的多个 Load 调用会在本轮结束时
+    /// 合并成一条消息一次性发送，模型可同时看到多张图/多段内容（v5.1.0）。
+    /// </summary>
+    void EnqueueMedia(PendingMedia media);
 }

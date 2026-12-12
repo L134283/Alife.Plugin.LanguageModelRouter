@@ -192,6 +192,12 @@ public class LanguageModelRouterConfig
     public string OwnerQq { get; set; } = "";                 // 主人 QQ 号：QQ 环境只允许该号触发命令
     public bool RequireOwnerQq { get; set; } = true;          // 是否强制校验主人 QQ（默认开）
 
+    /// <summary>
+    /// 附加外壳规则（每行一条，v5.1.0）：框架/插件给用户消息套了新外壳、命令认不出来时，
+    /// 在这里补一条即可，不必等插件更新。`re:` 开头按正则删除，其余按文本原样删除；`//` 开头是注释。
+    /// </summary>
+    public string ExtraWrapperRules { get; set; } = "";
+
     /// <summary>默认指令是否已补齐过。只在升级后补一次，之后用户改名/删除默认指令都不会被重新加回来。</summary>
     public bool CommandDefaultsMigrated { get; set; } = false;
 

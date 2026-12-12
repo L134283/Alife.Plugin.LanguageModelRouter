@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Alife.Plugin.LanguageModelRouter;
@@ -39,11 +40,15 @@ public static class CommandParser
     public readonly record struct SourceTarget(bool IsQq, bool IsGroup, long Id);
 
     /// <summary>
-    /// 框架系统推送块标记（对齐 ChatBot.PokeMessageTag）。
+    /// 框架系统推送块标记的兜底值。运行时优先用调用方传入的 <c>ChatBot.PokeMessageTag</c>
+    /// （框架改了这个常量时自动跟随，不再需要改本插件）。
     /// ChatBot 会把积压的 Poke 以 "\n\n[系统推送消息]\n……" 追加到用户消息末尾，
     /// 这些内容不是用户说的话，命令判定必须先把它们整块砍掉。
     /// </summary>
-    const string PokeBlockTag = "[系统推送消息]";
+    const string DefaultPokeBlockTag = "[系统推送消息]";
+
+    /// <summary>面板「附加外壳规则」里用这个前缀区分正则（其余按文本处理）。</summary>
+    const string RegexRulePrefix = "re:";
 
     /// <summary>QQ 说话人行：[123456(昵称)]:内容 / [123456]:内容。</summary>
     static readonly Regex SenderLineRegex = new(
@@ -84,14 +89,56 @@ public static class CommandParser
     /// <summary>
     /// 砍掉框架追加在末尾的「系统推送消息」块（Poke）。
     /// 块内是各个模块推给 AI 的通知，既不是用户正文，也不该参与命令的"只能单独成行"判定。
+    /// pokeTag 传 <c>ChatBot.PokeMessageTag</c>；不传则用兜底常量。
     /// </summary>
-    public static string StripPokeBlock(string? message)
+    public static string StripPokeBlock(string? message, string? pokeTag = null)
     {
         if (string.IsNullOrEmpty(message))
             return message ?? "";
 
-        int index = message.IndexOf(PokeBlockTag, StringComparison.Ordinal);
+        string tag = string.IsNullOrWhiteSpace(pokeTag) ? DefaultPokeBlockTag : pokeTag;
+        int index = message.IndexOf(tag, StringComparison.Ordinal);
         return index < 0 ? message : message[..index];
+    }
+
+    /// <summary>
+    /// 应用面板里的「附加外壳规则」（每行一条）。
+    /// `re:正则` 按正则删除；其余按文本原样删除。
+    /// 用途：框架/插件又给用户消息加了新外壳时，用户当天补一条规则即可，不必等插件发版。
+    /// 规则写错（正则非法）只跳过该条，不影响命令功能。
+    /// </summary>
+    public static string StripExtraRules(string message, IEnumerable<string>? extraRules)
+    {
+        if (string.IsNullOrEmpty(message) || extraRules == null)
+            return message;
+
+        foreach (string? raw in extraRules)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                continue;
+
+            string rule = raw.Trim();
+            try
+            {
+                if (rule.Length > RegexRulePrefix.Length
+                    && rule.StartsWith(RegexRulePrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    string pattern = rule[RegexRulePrefix.Length..].Trim();
+                    if (pattern.Length > 0)
+                        message = Regex.Replace(message, pattern, "\n", RegexOptions.None, TimeSpan.FromMilliseconds(200));
+                    continue;
+                }
+
+                if (rule.Length >= 2 && message.Contains(rule, StringComparison.Ordinal))
+                    message = message.Replace(rule, "\n", StringComparison.Ordinal);
+            }
+            catch
+            {
+                // 非法正则/超时：跳过这条规则
+            }
+        }
+
+        return message;
     }
 
     /// <summary>
@@ -102,13 +149,19 @@ public static class CommandParser
     ///    群聊里同一位说话人不能在此轮还发了别的话（其他人的发言不影响，由主人校验负责）。
     /// 系统推送块、发言方标记（消息来源:\[Xxx\]）与已知的追加提示词会先被剔除，不计入正文判定。
     /// </summary>
-    public static Result Find(string? message, IReadOnlyList<string>? triggers, IEnumerable<string>? wrapperTexts = null)
+    public static Result Find(
+        string? message,
+        IReadOnlyList<string>? triggers,
+        IEnumerable<string>? wrapperTexts = null,
+        string? pokeTag = null,
+        IEnumerable<string>? extraRules = null)
     {
         if (string.IsNullOrWhiteSpace(message) || triggers == null || triggers.Count == 0)
             return new Result(false, null, null, false);
 
-        message = StripPokeBlock(message);
+        message = StripPokeBlock(message, pokeTag);
         message = StripKnownWrapperTexts(message, wrapperTexts);
+        message = StripExtraRules(message, extraRules);
 
         bool isQq = IsQqContext(message);
 
@@ -129,36 +182,7 @@ public static class CommandParser
                     normalized = unlabeled.Trim();
             }
 
-            if (normalized.Length <= 1 || normalized[0] != '/')
-                continue;
-
-            string? matched = null;
-            string? argument = null;
-            foreach (string trigger in triggers)
-            {
-                if (string.IsNullOrWhiteSpace(trigger))
-                    continue;
-
-                string trimmedTrigger = trigger.Trim();
-
-                if (string.Equals(normalized, trimmedTrigger, StringComparison.OrdinalIgnoreCase))
-                {
-                    matched = trigger;
-                    break;
-                }
-
-                // 「触发词 + 纯数字」：如 /关闭群聊信息接收123456，数字部分作为参数交给动作处理
-                if (normalized.Length > trimmedTrigger.Length
-                    && normalized.StartsWith(trimmedTrigger, StringComparison.OrdinalIgnoreCase)
-                    && IsAllDigits(normalized[trimmedTrigger.Length..]))
-                {
-                    matched = trigger;
-                    argument = normalized[trimmedTrigger.Length..];
-                    break;
-                }
-            }
-
-            if (matched == null)
+            if (TryMatchTrigger(normalized, triggers, out string? matched, out string? argument) == false)
                 continue;
 
             // 严格校验：这条消息里不能还有别的内容
@@ -195,6 +219,126 @@ public static class CommandParser
         return new Result(false, null, null, isQq);
     }
 
+    /// <summary>
+    /// 在一行正文里定位命令。判定不依赖"外壳叫什么"，只看它的**字符类别**：
+    /// ① 命令前面允许残留任何"元数据"——方括号/圆括号块（块内文字随便）、空白、数字、冒号逗号等标点；
+    ///    一旦出现真正的用户正文（汉字/字母）就拒绝，避免「我也想 /重新生成 一下」被误判；
+    /// ② 命令后面只允许空白或收尾括号（壳剥离不彻底时的残留），别的文字一律不认；
+    /// ③ 支持「触发词 + 纯数字」参数写法（如 /关闭群聊信息接收123456）。
+    /// 这样框架把 [源(X)] 改名、或再套一层新括号壳，都不用改代码。
+    /// </summary>
+    static bool TryMatchTrigger(string line, IReadOnlyList<string> triggers, out string? matched, out string? argument)
+    {
+        matched = null;
+        argument = null;
+
+        for (int slash = 0; slash < line.Length; slash++)
+        {
+            if (line[slash] != '/')
+                continue;
+
+            if (IsShellOnly(line[..slash]) == false)
+                continue;
+
+            string candidate = line[slash..];
+            foreach (string trigger in triggers)
+            {
+                if (string.IsNullOrWhiteSpace(trigger))
+                    continue;
+
+                string trimmedTrigger = trigger.Trim();
+                if (candidate.StartsWith(trimmedTrigger, StringComparison.OrdinalIgnoreCase) == false)
+                    continue;
+
+                string tail = candidate[trimmedTrigger.Length..].Trim();
+
+                // 「触发词 + 纯数字」：如 /关闭群聊信息接收123456，数字部分作为参数交给动作处理
+                if (IsAllDigits(tail))
+                {
+                    matched = trigger;
+                    argument = tail;
+                    return true;
+                }
+
+                if (IsClosingOnly(tail))
+                {
+                    matched = trigger;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 这段文字是否只由"壳"构成：先整块删掉方括号/圆括号内容（块内是元数据，随便写），
+    /// 剩下的只能是空白、数字与常见标点；出现汉字/字母即视为用户正文。
+    /// 括号没闭合时直接判否（宁可漏判，不可误判）。
+    /// </summary>
+    static bool IsShellOnly(string text)
+    {
+        if (text.Length == 0)
+            return true;
+
+        StringBuilder rest = new(text.Length);
+        int index = 0;
+        while (index < text.Length)
+        {
+            char c = text[index];
+            if (c is '[' or '【' or '(' or '（')
+            {
+                char closer = c switch
+                {
+                    '[' => ']',
+                    '【' => '】',
+                    '(' => ')',
+                    _ => '）'
+                };
+
+                int end = text.IndexOf(closer, index + 1);
+                if (end < 0)
+                    return false;
+
+                index = end + 1;
+                continue;
+            }
+
+            rest.Append(c);
+            index++;
+        }
+
+        foreach (char c in rest.ToString())
+        {
+            if (char.IsWhiteSpace(c) || char.IsDigit(c))
+                continue;
+
+            if (c is ':' or '：' or ',' or '，' or '、' or '-' or '_' or '.' or '。' or '|' or '#' or '*' or '·' or '→' or '>' or '、' or ';' or '；')
+                continue;
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>只剩收尾括号（壳剥离不彻底时的残留）也放行，例如 `[源(X)]/r]`。</summary>
+    static bool IsClosingOnly(string text)
+    {
+        foreach (char c in text)
+        {
+            if (char.IsWhiteSpace(c))
+                continue;
+
+            if (c is ']' or ')' or '）' or '】' or '>' or '》')
+                continue;
+
+            return false;
+        }
+
+        return true;
+    }
+
     /// <summary>解析群聊消息头部的群号：[群聊消息(123456,群名)]，不是群聊消息返回 null。</summary>
     public static string? ParseGroupId(string? message)
     {
@@ -229,13 +373,18 @@ public static class CommandParser
     /// 剥掉标记会让重发那一轮不要求标签，于是桌宠没有气泡、QQ 也不发消息。
     /// 没有正文时返回 null。
     /// </summary>
-    public static string? ExtractUserText(string? message, IEnumerable<string>? wrapperTexts = null)
+    public static string? ExtractUserText(
+        string? message,
+        IEnumerable<string>? wrapperTexts = null,
+        string? pokeTag = null,
+        IEnumerable<string>? extraRules = null)
     {
         if (string.IsNullOrWhiteSpace(message))
             return null;
 
-        string cleaned = StripPokeBlock(message);
+        string cleaned = StripPokeBlock(message, pokeTag);
         cleaned = StripKnownWrapperTexts(cleaned, wrapperTexts);
+        cleaned = StripExtraRules(cleaned, extraRules);
 
         List<string> kept = new();
         bool hasContent = false;
@@ -359,7 +508,12 @@ public static class CommandParser
                     i++;
                     line = next;
                 }
-                continue;
+
+                // 括号块后面可能还跟着正文（提示词和命令粘在同一行）：保留「最后一个右括号」之后的部分继续判定
+                int close = line.LastIndexOfAny([')', '）']);
+                line = close < 0 ? "" : line[(close + 1)..].Trim();
+                if (line.Length == 0)
+                    continue;
             }
 
             // 方括号说明块：单行 [..] 由后面的 StripLeadingTags 处理；跨行的先吞掉

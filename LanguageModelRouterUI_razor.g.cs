@@ -28,6 +28,9 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
     // 订阅标记，Dispose 时退订静态事件，避免累积订阅（内存泄漏 + 重复刷新）
     bool _subscribed;
 
+    /// <summary>「最近未识别的命令」查看结果（空 = 未展开）。</summary>
+    string _commandMissText = "";
+
     const string Css = @"
 .ls-container {
   --ls-bg: #080706;
@@ -1344,6 +1347,38 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
 }
 .ls-note { font-size: 10.5px; color: var(--ls-text-mute); line-height: 1.55; margin: 4px 0 10px 2px; }
 
+/* 多行输入（附加外壳规则）与命令诊断原文 */
+.ls-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(232,198,90,0.22);
+  background: rgba(0,0,0,0.35);
+  color: var(--ls-text);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.6;
+  resize: vertical;
+}
+.ls-textarea:focus { outline: none; border-color: var(--ls-gold); box-shadow: 0 0 12px rgba(232,198,90,0.18); }
+.ls-cmd-miss {
+  margin: 6px 0 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(232,198,90,0.18);
+  background: rgba(0,0,0,0.4);
+  color: var(--ls-text-dim);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 260px;
+  overflow: auto;
+}
+
 ";
 
 
@@ -2336,6 +2371,50 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
             for (int i = 0; i < Configuration.CommandRules.Count; i++)
                 CommandRuleRow(b, i);
 
+            // 抗「消息外壳」变化：框架/插件换了消息头的形状时，这里补一条规则即可，不用等插件更新
+            AddTextArea(b, "附加外壳规则（每行一条，可留空）", Configuration.ExtraWrapperRules ?? "",
+                v => Configuration.ExtraWrapperRules = v ?? "", 3,
+                "re:^\\[系统提示[：:].*\\]   或   【今日天气】");
+            Note(b, "① `re:` 开头按正则删除整段；② 其它文本按原样删除；③ `//` 开头的行是注释。命令判定已能容忍任意方括号/圆括号外壳，一般不需要填");
+
+            // 命令认不出来时看这里：留存的是"明明出现命令字样却没被识别"的原始消息
+            b.OpenElement(_seq++, "div");
+            b.AddAttribute(_seq++, "class", "ls-add-row");
+            b.OpenElement(_seq++, "button");
+            b.AddAttribute(_seq++, "type", "button");
+            b.AddAttribute(_seq++, "class", "ls-btn-add");
+            b.AddAttribute(_seq++, "onclick", EventCallback.Factory.Create(this, () =>
+            {
+                _commandMissText = CommandMissLog.ReadRecent(6);
+                StateHasChanged();
+            }));
+            b.AddContent(_seq++, "查看最近未识别的命令");
+            b.CloseElement();
+            if (string.IsNullOrEmpty(_commandMissText) == false)
+            {
+                b.OpenElement(_seq++, "button");
+                b.AddAttribute(_seq++, "type", "button");
+                b.AddAttribute(_seq++, "class", "ls-btn");
+                b.AddAttribute(_seq++, "onclick", EventCallback.Factory.Create(this, () =>
+                {
+                    _commandMissText = "";
+                    StateHasChanged();
+                }));
+                b.AddContent(_seq++, "收起");
+                b.CloseElement();
+            }
+            b.CloseElement();
+
+            if (string.IsNullOrEmpty(_commandMissText))
+                Note(b, "点上面的按钮可查看最近没被识别成命令的原文（也存于 Temp/lmr-command-miss.log）");
+            else
+            {
+                b.OpenElement(_seq++, "pre");
+                b.AddAttribute(_seq++, "class", "ls-cmd-miss");
+                b.AddContent(_seq++, _commandMissText);
+                b.CloseElement();
+            }
+
             b.OpenElement(_seq++, "div");
             b.AddAttribute(_seq++, "class", "ls-add-row");
             b.OpenElement(_seq++, "button");
@@ -2586,6 +2665,24 @@ public partial class LanguageModelRouterUI : ModuleUIBase<LanguageModelRouter, L
         b.AddAttribute(_seq++, "ValueChanged",
             EventCallback.Factory.Create<string>(this, setter));
         b.CloseComponent();
+    }
+
+    /// <summary>多行输入（原生 textarea，配色与 AddInput 一致）。</summary>
+    void AddTextArea(RenderTreeBuilder b, string label, string value, Action<string> setter, int rows = 3, string? placeholder = null)
+    {
+        AddLabel(b, label);
+        b.OpenElement(_seq++, "textarea");
+        b.AddAttribute(_seq++, "class", "ls-textarea");
+        b.AddAttribute(_seq++, "rows", rows);
+        if (string.IsNullOrEmpty(placeholder) == false)
+            b.AddAttribute(_seq++, "placeholder", placeholder);
+        b.AddAttribute(_seq++, "value", value);
+        b.AddAttribute(_seq++, "oninput", EventCallback.Factory.Create<ChangeEventArgs>(this, e =>
+        {
+            setter(e.Value?.ToString() ?? "");
+            StateHasChanged();
+        }));
+        b.CloseElement();
     }
 
     void AddPassword(RenderTreeBuilder b, string label, string value, Action<string> setter)

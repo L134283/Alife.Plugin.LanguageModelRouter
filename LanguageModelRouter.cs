@@ -266,6 +266,10 @@ public partial class LanguageModelRouter(
                 {
                     functionService.RegisterHandler(multimodalHandler, DocumentMode.Explicit, DestroyCancellationToken);
                     registeredMultimodalHandler = multimodalHandler;
+
+                    // 多图合并（v5.1.0）：本轮结束（Load 系函数已执行完）时，把排队的内容一次性发给模型
+                    ChatBot.ChatFinished += OnChatFinishedFlushMedia;
+                    mediaBatchSubscribed = true;
                 }
             }
         }
@@ -284,6 +288,13 @@ public partial class LanguageModelRouter(
         UnsubscribeCommandInterceptor();
         ClearPendingCommand();
         ClearPendingSilentGroupRound();
+
+        if (mediaBatchSubscribed)
+        {
+            ChatBot.ChatFinished -= OnChatFinishedFlushMedia;
+            mediaBatchSubscribed = false;
+        }
+        mediaBatch.Clear();
 
         if (registeredHandler != null)
         {
@@ -1120,6 +1131,8 @@ public partial class LanguageModelRouter(
         {
             sb.AppendLine();
             sb.AppendLine("其中部分渠道组开启了「原生多模态」或「音频输入」。当需要分析图片/视频/音频时，你可以使用 LoadImage / LoadVideo / LoadAudio 函数查看这些内容。");
+            sb.AppendLine("同一轮里可以连续调用多个 Load 函数：它们会在本轮结束时合并成一次查看，你能同时看到全部内容"
+                + "（适合对比多张图、看一组截图或连续画面），不必一张一张分开看。");
             sb.AppendLine(cfg.EnablePersistentMedia
                 ? "查看内容时可以用 persistent=true 让它常驻上下文：之后的若干轮对话里你依然能看到它（直到对话被压缩归档）。"
                   + "用户主动发图给你看、或需要后续持续参考时请用 persistent=true；只是顺手看一眼、无需记住时不要传，省 token。"

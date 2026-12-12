@@ -9,17 +9,16 @@ using System.Threading.Tasks;
 using Alife.Framework;
 using Alife.Function.FunctionCaller;
 using Microsoft.SemanticKernel;
-using Microsoft.SemanticKernel.ChatCompletion;
 
 namespace Alife.Plugin.LanguageModelRouter;
 
 /// <summary>
 /// Load 系多模态函数的统一工具：把"本机路径或网络地址"归一化为可直接读取的本地文件，
 /// 并以统一的 (pathOrUrl, persistent) 参数构建 AI 可调用函数。
-/// 行为对齐官方 Alife.Function.Language.OpenAI 的 AlifeContentUtility，并做了三点防卡死加固：
+/// 行为对齐官方 Alife.Function.Language.OpenAI 的 AlifeContentUtility（含 v5.1.0 的"本轮内容合并发送"），并做了三点加固：
 /// ① 网址先下载到本地再读取，下载有独立超时（面板可配，默认 30s），超时立刻放弃并把原因告诉 AI/用户；
-/// ② 下载 + 读取 + 追加对话全部放到后台：框架会等函数执行完才结束本轮（XmlFunctionCaller.EndFeeding），
-///   一段慢下载以前会把整轮对话乃至桌宠一起卡住；
+/// ② 函数只把内容放进队列，下载 + 读取 + 发送全部放到本轮结束后的后台任务：框架会等函数执行完才结束本轮
+///   （XmlFunctionCaller.EndFeeding），一段慢下载以前会把整轮对话乃至桌宠一起卡住；
 /// ③ 同一链接在可配的缓存时长内复用本地文件，失败链接在可配的暂停期内直接拒绝重试，
 ///   避免"反复看同一张图反复卡死"。
 /// </summary>
@@ -46,7 +45,7 @@ public static class AlifeContentUtility
                 new XmlParameter { Name = "pathOrUrl", Type = "String", Description = "本机文件路径或可直链访问的网络地址" },
                 new XmlParameter { Name = "persistent", Type = "bool", Description = "将内容常驻上下文以持续分析（在后续多轮对话中依然可见），默认false（仅本次分析后即移除）" },
             ],
-            Invoker = (context, cancellationToken) =>
+            Invoker = (context, _) =>
             {
                 string? pathOrUrl = GetParameter(context, "pathOrUrl", "path", "url");
                 if (string.IsNullOrWhiteSpace(pathOrUrl))
@@ -92,8 +91,10 @@ public static class AlifeContentUtility
                 int? keepRounds = executor.GetMediaKeepRounds();
 
                 // 关键：不在本轮同步等待下载。框架的 XmlFunctionCaller 会等函数执行完才结束本轮对话，
-                // 下载慢/卡住时整轮对话（以及桌宠）都被拖着；改为后台执行，本轮立即结束，结果由下一轮回答。
-                _ = LoadAndChatAsync(chatBot, config, fileToContent, pathOrUrl, persistent, keepRounds, cancellationToken);
+                // 下载慢/卡住时整轮对话（以及桌宠）都被拖着；这里只入队，下载/读取/发送统一放到本轮结束后的后台任务。
+                // 同一轮里多次 Load 会一起入队，本轮结束时合并成一条消息——模型能同时看到多张图（v5.1.0）。
+                executor.EnqueueMedia(new PendingMedia(pathOrUrl, persistent, keepRounds, protocolTypeName, fileToContent));
+                Console.WriteLine($"[灵枢] 已加入本轮待查看队列：{ShortenUrl(pathOrUrl)}（本轮结束统一查看）");
                 return Task.CompletedTask;
             }
         };
@@ -110,21 +111,17 @@ public static class AlifeContentUtility
         return current != null && MediaHygiene.NormalizeSource(current).Contains(source, StringComparison.Ordinal);
     }
 
-    /// <summary>后台任务：解析链接 / 校验文件 → 读入内容 → 追加一条消息并触发一次正常对话。</summary>
-    static async Task LoadAndChatAsync(
-        ChatBot chatBot,
-        LanguageModelRouterConfig? config,
-        Func<string, bool, KernelContent> fileToContent,
-        string pathOrUrl,
-        bool persistent,
-        int? keepRounds,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// 解析一条待查看媒体：链接下载（命中缓存则直接复用）→ 文件校验 → 读入内容 → 标注来源。
+    /// 由语言模型在本轮结束时统一调用（多个条目可并行），失败抛异常，由调用方汇总后提示用户。
+    /// </summary>
+    public static async Task<KernelContent> ResolveContentAsync(
+        PendingMedia media, LanguageModelRouterConfig? config, CancellationToken cancellationToken)
     {
-        bool isUrl = IsUrl(pathOrUrl);
+        bool isUrl = IsUrl(media.Source);
         int timeoutSeconds = ResolveLoadTimeoutSeconds(config);
         long maxBytes = Math.Max(1, config?.MediaMaxMegabytes ?? 10) * 1024L * 1024L;
-        string localPath = pathOrUrl;
-        bool fromCache = false;
+        string localPath = media.Source;
 
         using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         if (timeoutSeconds > 0)
@@ -135,61 +132,49 @@ public static class AlifeContentUtility
             if (isUrl)
             {
                 long startedAt = Environment.TickCount64;
-                (localPath, fromCache) = await ResolveUrlToFileAsync(
-                    pathOrUrl, maxBytes, ResolveCacheLifetime(config), timeoutSource.Token);
+                (localPath, bool fromCache) = await ResolveUrlToFileAsync(
+                    media.Source, maxBytes, ResolveCacheLifetime(config), timeoutSource.Token);
                 Console.WriteLine(fromCache
-                    ? $"[灵枢] 内容命中本地缓存（不再下载）：{ShortenUrl(pathOrUrl)}"
-                    : $"[灵枢] 内容下载完成（{Environment.TickCount64 - startedAt}ms）：{ShortenUrl(pathOrUrl)}");
+                    ? $"[灵枢] 内容命中本地缓存（不再下载）：{ShortenUrl(media.Source)}"
+                    : $"[灵枢] 内容下载完成（{Environment.TickCount64 - startedAt}ms）：{ShortenUrl(media.Source)}");
             }
 
             if (File.Exists(localPath) == false)
-            {
-                chatBot.Poke($"本地文件不存在：{localPath}");
-                return;
-            }
+                throw new FileNotFoundException($"本地文件不存在：{localPath}");
 
             long fileSize = new FileInfo(localPath).Length;
             if (fileSize <= 0)
-            {
-                chatBot.Poke("内容读取失败：文件为空。");
-                return;
-            }
+                throw new Exception("内容读取失败：文件为空。");
             if (fileSize > maxBytes)
+                throw new Exception($"内容过大（{fileSize / 1024 / 1024.0:F1} MB，上限 {maxBytes / 1024 / 1024} MB），已取消发送以避免上游拒绝。");
+
+            KernelContent content = media.ToContent(localPath, media.Persistent);
+            // 记下来源：媒体到期被剥离时据此识别，避免 AI 用聊天记录里的同一链接把它再加载回来
+            content.Metadata = MediaHygiene.WithSource(content.Metadata, media.Source);
+            return content;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested == false)
+        {
+            if (isUrl)
             {
-                chatBot.Poke($"内容过大（{fileSize / 1024 / 1024.0:F1} MB，上限 {maxBytes / 1024 / 1024} MB），已取消发送以避免上游拒绝。");
-                return;
+                MarkFailureCooldown(media.Source, ResolveFailureCooldownSeconds(config));
+                DeleteBrokenFile(localPath);
             }
 
-            KernelContent content = fileToContent(localPath, persistent);
-            // 记下来源：媒体到期被剥离时据此识别，避免 AI 用聊天记录里的同一链接把它再加载回来
-            content.Metadata = MediaHygiene.WithSource(content.Metadata, pathOrUrl);
-            StartContentChat(chatBot, content, persistent, keepRounds);
+            Console.WriteLine($"[灵枢] 内容加载超时（{timeoutSeconds} 秒）：{ShortenUrl(media.Source)}");
+            throw new Exception($"内容加载超时（{timeoutSeconds} 秒）：链接可能已过期或网络不通，可以稍后重试，或让用户重新发送一次内容。");
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception e) when (e is not OperationCanceledException)
         {
-            // 对话被打断 / 模块卸载：静默结束，不打扰用户
-            Console.WriteLine("[灵枢] 内容加载已取消（对话中断或插件卸载）");
-        }
-        catch (OperationCanceledException)
-        {
-            string text = $"内容加载超时（{timeoutSeconds} 秒）：链接可能已过期或网络不通，本轮不再等待。"
-                + "可以稍后重试，或让用户重新发送一次内容。";
-            Console.WriteLine($"[灵枢] {text}（{ShortenUrl(pathOrUrl)}）");
             if (isUrl)
             {
-                MarkFailureCooldown(pathOrUrl, ResolveFailureCooldownSeconds(config));
+                if (e is HttpRequestException)
+                    MarkFailureCooldown(media.Source, ResolveFailureCooldownSeconds(config));
                 DeleteBrokenFile(localPath);
             }
-            SafePoke(chatBot, text);
-        }
-        catch (Exception e)
-        {
-            Console.WriteLine($"[灵枢] 内容加载失败：{e.Message}（{ShortenUrl(pathOrUrl)}）");
-            if (isUrl && e is HttpRequestException)
-                MarkFailureCooldown(pathOrUrl, ResolveFailureCooldownSeconds(config));
-            if (isUrl)
-                DeleteBrokenFile(localPath);
-            SafePoke(chatBot, $"内容加载失败：{e.Message}");
+
+            Console.WriteLine($"[灵枢] 内容加载失败：{e.Message}（{ShortenUrl(media.Source)}）");
+            throw;
         }
     }
 
@@ -207,71 +192,8 @@ public static class AlifeContentUtility
         }
     }
 
-    /// <summary>
-    /// 把内容作为一条正常用户消息加入对话并触发一次正常对话（AI 自身直接回答，无中间人二次转述）。
-    /// persistent=false 且本组未开启「限制媒体保留轮数」（keepRounds=null）时，对话结束后移除该媒体消息（旧行为）；
-    /// persistent=true，或本组开启了限制且轮数 &gt; 0，则留在上下文（后者由序列化层在 N 轮后自动剥离）。
-    /// 不 await：避免阻塞调用方（对齐官方写法），对话仍会走本插件的容灾管道。
-    /// </summary>
-    static void StartContentChat(ChatBot chatBot, KernelContent content, bool persistent, int? keepRounds)
-    {
-        ChatMessageContent message = new(AuthorRole.User, [content])
-        {
-            Content = persistent ? $"[多模态内容({content.GetType().Name})·常驻]" : $"[多模态内容({content.GetType().Name})]"
-        };
-
-        _ = RunAsync();
-
-        async Task RunAsync()
-        {
-            bool keep = false;
-            try
-            {
-                ChatResult result = await chatBot.ChatAsync(message, false);
-                if (result.Exception != null)
-                    SafePoke(chatBot, "多模态内容分析失败：" + result.Exception.Message);
-                else
-                    keep = persistent || keepRounds is > 0;
-            }
-            catch (Exception e)
-            {
-                SafePoke(chatBot, "多模态内容分析失败：" + e.Message);
-            }
-
-            if (keep == false)
-                await RemoveContentMessageAsync(chatBot, message);
-        }
-    }
-
-    /// <summary>Poke 的安全包装：角色活动正在销毁时 ChatBot 可能已不可用，不能让它把后台任务搞崩。</summary>
-    static void SafePoke(ChatBot chatBot, string message)
-    {
-        try { chatBot.Poke(message); } catch { }
-    }
-
-    /// <summary>移除临时媒体消息；失败时重试一次，避免残留（残留会被媒体卫生层在下一轮剥离，但仍应尽量清干净）。</summary>
-    static async Task RemoveContentMessageAsync(ChatBot chatBot, ChatMessageContent message)
-    {
-        for (int attempt = 0; attempt < 2; attempt++)
-        {
-            try
-            {
-                await chatBot.EditChatHistoryAsync(thread =>
-                {
-                    thread.ChatHistory.Remove(message);
-                    return Task.CompletedTask;
-                }, "移除多模态资源");
-                return;
-            }
-            catch (Exception e)
-            {
-                if (attempt == 1)
-                    Console.WriteLine($"[灵枢] 移除临时媒体消息失败（媒体卫生层会在下一轮剥离）：{e.Message}");
-                else
-                    await Task.Delay(200);
-            }
-        }
-    }
+    /// <summary>日志/提示里的来源预览（含本机路径与网址）。</summary>
+    public static string ShortenSource(string pathOrUrl) => ShortenUrl(pathOrUrl);
 
     /// <summary>
     /// 解析 persistent 参数：新参数优先；兼容旧 temp（语义相反，temp=true 等价 persistent=false）。
